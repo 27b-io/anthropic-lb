@@ -72,6 +72,34 @@ impl cachekit::backend::Backend for ErroringBackend {
     }
 }
 
+/// Backend where every operation fails with cachekit's own command timeout,
+/// as the Redis backend does 5 s into a stalled connection.
+struct TimingOutBackend;
+
+#[async_trait::async_trait]
+impl cachekit::backend::Backend for TimingOutBackend {
+    async fn get(&self, _key: &str) -> Result<Option<Vec<u8>>, cachekit::BackendError> {
+        Err(cachekit::BackendError::timeout("command timed out"))
+    }
+    async fn set(
+        &self,
+        _key: &str,
+        _value: Vec<u8>,
+        _ttl: Option<Duration>,
+    ) -> Result<(), cachekit::BackendError> {
+        Err(cachekit::BackendError::timeout("command timed out"))
+    }
+    async fn delete(&self, _key: &str) -> Result<bool, cachekit::BackendError> {
+        Err(cachekit::BackendError::timeout("command timed out"))
+    }
+    async fn exists(&self, _key: &str) -> Result<bool, cachekit::BackendError> {
+        Err(cachekit::BackendError::timeout("command timed out"))
+    }
+    async fn health(&self) -> Result<cachekit::backend::HealthStatus, cachekit::BackendError> {
+        Err(cachekit::BackendError::timeout("command timed out"))
+    }
+}
+
 /// Backend where every operation hangs well past any op timeout (AC10).
 struct SlowBackend;
 
@@ -881,6 +909,34 @@ async fn response_cache_write_slots_bound_timed_out_writes() {
         free() == WriteSlots::CAP
     })
     .await;
+}
+
+// LAB-11758: with `op_timeout_ms` above cachekit's 5 s command timeout, a
+// stalled write ends in cachekit's timeout error, not ours. fred still holds
+// it until the connection closes, so it keeps its slot like any timed-out
+// write: the write after the last slot is skipped.
+#[tokio::test]
+async fn response_cache_write_slots_hold_on_the_backend_command_timeout() {
+    let mut rc = test_response_cache(Arc::new(TimingOutBackend), &["geo"], 30_000);
+    rc.write_slots = Some(WriteSlots::new(Duration::from_secs(3600)));
+    let surface = CacheSurface::Messages;
+    let entry = CachedResponse {
+        status: 200,
+        content_type: "application/json".to_string(),
+        body: b"{}".to_vec(),
+    };
+    let free = || rc.write_slots.as_ref().unwrap().free.available_permits();
+    for i in 0..WriteSlots::CAP {
+        rc.store("geo", &format!("k{i}"), &entry, surface).await;
+        assert_eq!(free(), WriteSlots::CAP - 1 - i);
+    }
+    rc.store("geo", "refused", &entry, surface).await;
+    assert_eq!(
+        rc.errors_for(surface).load(Ordering::Relaxed),
+        WriteSlots::CAP as u64 + 1,
+        "sixteen backend timeouts, then one write skipped for want of a slot"
+    );
+    assert_eq!(free(), 0);
 }
 
 // LAB-11758: a client that disconnects mid-write must not take a slot from

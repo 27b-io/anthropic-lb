@@ -77,8 +77,9 @@ pub(crate) struct ResponseCache {
 /// caller gave up at `op_timeout`.
 ///
 /// So a write needs one of `CAP` slots. A write that ends, either way, frees
-/// its slot at once. One that times out keeps the slot for `HOLD`, by when
-/// fred has closed the connection and refuses new ops. A stalled connection
+/// its slot at once. One that times out, at `op_timeout` or at cachekit's own
+/// command timeout when `op_timeout` is the longer, keeps the slot for
+/// `HOLD`, by when fred has closed the connection and refuses new ops. A stalled connection
 /// is therefore handed at most `CAP` values per `HOLD`. On a healthy Redis
 /// this also caps concurrent writes at `CAP`. Reads carry no value and take
 /// no slot.
@@ -471,7 +472,17 @@ impl ResponseCache {
         };
         let op = async { cache.secure_cache()?.set(key, entry).await };
         let outcome = tokio::time::timeout(self.op_timeout, op).await;
-        if let (Err(_), Some((slots, slot))) = (&outcome, slot) {
+        let timed_out = match &outcome {
+            Err(_) => true,
+            // cachekit's command timeout, which fires first when `op_timeout`
+            // is the longer. fred skips a command it timed out itself, but
+            // holds it until the connection closes.
+            Ok(Err(cachekit::CachekitError::Backend(e))) => {
+                e.kind == cachekit::BackendErrorKind::Timeout
+            }
+            Ok(_) => false,
+        };
+        if let (true, Some((slots, slot))) = (timed_out, slot) {
             slots.hold(slot); // fred may still hold the SET and its value
         }
         match outcome {

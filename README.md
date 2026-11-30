@@ -1495,8 +1495,9 @@ request proceeds upstream exactly as if the cache did not exist. With
   written to it and time out at `op_timeout_ms`, and the Redis driver keeps
   each one in memory, entry included; most fail when it closes, but some can
   reach Redis after the reconnect. So a write needs one of 16 slots: a write
-  that times out keeps its slot for 10 s, and a write with no free slot is
-  skipped and counts as an error. A stalled connection is handed at most 16
+  that times out, at `op_timeout_ms` or at the driver's own 5 s command
+  timeout when `op_timeout_ms` is the longer, keeps its slot for 10 s, and a
+  write with no free slot is skipped and counts as an error. A stalled connection is handed at most 16
   entries per 10 s, plus any write whose request was cancelled inside its
   `op_timeout_ms`: that one frees its slot at once, so a client that
   disconnects cannot hold up other clients' writes. On a healthy Redis this
