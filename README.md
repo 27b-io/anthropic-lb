@@ -887,6 +887,7 @@ per-client counters.
 |:------|:-------|:------------|
 | `/*` | Any | Proxied to upstream Anthropic API |
 | `/v1/chat/completions` | POST | OpenAI-compatible → Anthropic translation |
+| `/v1/lb/health` | GET | Pool health for the caller's routable endpoints — any client key (see below) |
 | `/_stats` | GET | JSON stats (utilization, tokens, budgets, live sessions) |
 | `/metrics` | GET | Prometheus-format metrics |
 
@@ -894,6 +895,53 @@ All endpoints are gated by `[[clients]]` (or legacy `proxy_key`) and
 `allowed_ips`. `/_stats` and `/metrics` are **operator- and reader-scoped**: under
 `[[clients]]` they require a credential whose name is in `operators` or `admin_readers`
 (401 unauthenticated / 403 for any other client — see §Security).
+
+### Pool health (`GET /v1/lb/health`)
+
+A cheap JSON read a client can poll to decide when to schedule work, before it
+spends a token. The proxy answers it itself; it is never forwarded upstream,
+and a call never counts against the caller's daily budget or token usage.
+
+**Auth.** Any valid credential gets `200`: a client key, an operator key or an
+`admin_readers` key, sent as `x-api-key` or as `Authorization: Bearer`. No key
+or a bad key gets `401`, counted in `anthropic_auth_failures_total{route="health"}`
+and throttled like any other failed auth. `allowed_ips` applies. It sits under
+`/v1/` so an edge that passes only the API prefix still reaches it.
+
+**Scope.** The view covers the endpoints the caller can be routed to: its
+`allowed_endpoints` when it has any, otherwise every endpoint. It names no
+endpoint, account or other client and reflects no upstream header.
+
+```json
+{
+  "status": "elevated",
+  "endpoints": { "available": 3, "total": 4 },
+  "five_hour": { "utilization": 0.74, "resets_at": 1764590400 },
+  "seven_day": { "utilization": 0.41, "resets_at": 1764892800 },
+  "emergency_brake": false,
+  "budget": { "daily_limit": 5000000, "used_today": 1250000, "resets_at": 1764633600 }
+}
+```
+
+| Field | Meaning |
+|:------|:--------|
+| `status` | `healthy`, `elevated`, `critical` or `exhausted`. `exhausted` when `endpoints.available` is 0 or the emergency brake is active. Otherwise the `x-budget-status` bands applied to the more utilised of the two windows: below 0.70 `healthy`, below 0.85 `elevated`, below 0.95 `critical`, else `exhausted` (the header's `emergency`). The header's utilization-limit upgrade applies too: one band up once the value reaches 80% of the caller's `client_utilization_limits` entry. An operator sees the pool's band, where its header always reads `healthy` |
+| `endpoints.available` | Endpoints the router would pick now: not hard-limited (429 cooldown), not circuit-broken, weekly claim not rejected, and under `soft_limit` with routing weight left |
+| `endpoints.total` | Endpoints in the caller's routable set, OpenAI-protocol ones included |
+| `five_hour.utilization`, `seven_day.utilization` | Mean time-adjusted utilisation (0–1) of the routable Anthropic-protocol endpoints that report the window, as routing reads it (near-reset discount and status floors applied). A window that has already reset counts as 0. `null` when no endpoint reports it. OpenAI-protocol endpoints report no utilisation and are left out |
+| `five_hour.resets_at`, `seven_day.resets_at` | Earliest future reset among those endpoints, Unix seconds; `null` when none is known |
+| `emergency_brake` | Whether the emergency brake is refusing non-operator traffic. The brake reads the whole pool, not just the caller's set |
+| `budget` | The caller's daily token budget (`daily_limit`, `used_today`, `resets_at` = next UTC midnight, Unix seconds), or `null` when it has none |
+
+**Per-replica view.** Each replica answers from its own view of upstream
+utilisation, refreshed by the traffic and probes it handles; replicas are not
+aggregated, so two calls can land on replicas that disagree slightly. Redis
+syncs budgets and hard limits only; `budget.used_today` is this replica's copy
+of the shared counter, raised to the fleet-wide value on every sync pass.
+
+**Polling.** Poll at most once a minute. Utilisation moves slowly between
+resets, and every call is an authenticated request that shares the
+failed-auth throttle with the rest of the proxy.
 
 ### Session context-window visibility
 
