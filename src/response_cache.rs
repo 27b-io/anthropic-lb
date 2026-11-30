@@ -48,7 +48,7 @@ impl CacheSurface {
 /// collision could not decrypt another client's entry. The map doubles as
 /// the opt-in allow-list: no entry, no cache (AC2). All values are
 /// encrypted before any storage layer sees them, in-process L1 included
-/// (verified against cachekit-rs 0.13.1 `SecureCache::set_with_ttl`, which
+/// (verified against cachekit-rs 0.14.0 `SecureCache::set_with_ttl`, which
 /// writes ciphertext to both L1 and the backend).
 pub(crate) struct ResponseCache {
     pub(crate) clients: HashMap<String, cachekit::CacheKit>,
