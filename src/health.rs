@@ -34,7 +34,9 @@ pub(crate) struct BudgetHealth {
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct EndpointCounts {
     /// Endpoints the router would pick now: candidates (not hard-limited,
-    /// not circuit-broken, claim not rejected) that pass the healthy filter.
+    /// not circuit-broken, claim not rejected) that pass the healthy filter,
+    /// or, when none does, those with routing weight left, which the picker
+    /// degrades into. 0 exactly when the picker has nothing to serve with.
     pub(crate) available: usize,
     pub(crate) total: usize,
 }
@@ -96,12 +98,20 @@ impl AppState {
         let allowed = caller.allowed_endpoints();
         let routable = |i: EndpointIdx| allowed.is_none_or(|a| self.endpoint_named_in(a, i));
 
-        let available = self
-            .routing_candidates("", &[])
-            .await
+        let mut candidates = self.routing_candidates("", &[]).await;
+        candidates.retain(|c| routable(c.endpoint));
+        let healthy = candidates
             .iter()
-            .filter(|c| routable(c.endpoint) && self.is_healthy(c.gate, c.weight))
+            .filter(|c| self.is_healthy(c.gate, c.weight))
             .count();
+        // With no healthy candidate the picker degrades into the soft-limited
+        // ones that still carry weight, and serves; 0 here only when it
+        // returns None.
+        let available = if healthy > 0 {
+            healthy
+        } else {
+            candidates.iter().filter(|c| c.weight > 0.0).count()
+        };
 
         let mut total = 0;
         let (mut five_hour, mut seven_day) = (WindowAcc::default(), WindowAcc::default());

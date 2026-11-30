@@ -198,6 +198,8 @@ async fn health_available_excludes_hard_limited_and_soft_limited_endpoints() {
         wide.endpoints.available, 2,
         "soft-limited EP_B is unavailable"
     );
+    let scoped = state.pool_health(&state.caller(SCOPED)).await;
+    assert_eq!((scoped.endpoints.available, scoped.status), (1, "healthy"));
 
     state.endpoints[0]
         .rate_info
@@ -207,6 +209,25 @@ async fn health_available_excludes_hard_limited_and_soft_limited_endpoints() {
     let scoped = state.pool_health(&state.caller(SCOPED)).await;
     assert_eq!(scoped.endpoints.available, 0);
     assert_eq!(scoped.status, "exhausted");
+}
+
+#[tokio::test]
+async fn health_counts_the_soft_limited_endpoints_the_picker_degrades_into() {
+    // The scoped client's only endpoint is over soft_limit, and the brake is
+    // off: the picker still serves it, so the view must not say exhausted.
+    let state = health_state("http://127.0.0.1:9", |s| {
+        s.soft_limit = 0.9;
+        s.emergency_brake = false;
+    });
+    set_util(&state, 0, 0.92, 0.1).await;
+    set_util(&state, 1, 0.1, 0.1).await;
+    let scoped = state.caller(SCOPED);
+    let health = state.pool_health(&scoped).await;
+    assert_eq!((health.endpoints.available, health.status), (1, "critical"));
+    let picked = state
+        .pick_endpoint_for_client(None, "", &[], &scoped, FastRequest::STANDARD, true)
+        .await;
+    assert_eq!(picked, Some(0), "the picker serves the degraded endpoint");
 }
 
 #[tokio::test]
