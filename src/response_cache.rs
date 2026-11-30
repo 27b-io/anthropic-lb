@@ -407,6 +407,12 @@ impl ResponseCache {
         }
     }
 
+    /// Write slots not taken; `None` without the Redis backend.
+    #[cfg(test)]
+    pub(crate) fn free_write_slots(&self) -> Option<usize> {
+        Some(self.write_slots.as_ref()?.free.available_permits())
+    }
+
     /// Read an entry. Every failure mode — no encryption handle, backend
     /// error, decrypt error, timeout — degrades to
     /// `None` and the request proceeds upstream (AC10). Diagnostics carry the

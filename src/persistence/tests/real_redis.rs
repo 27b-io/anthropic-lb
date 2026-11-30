@@ -65,6 +65,7 @@ mod redis_integration {
         FastTickSkipsSlowReads = 22,
         ResponseCacheRedisReconnect = 23,
         ResponseCacheRedisOutageBound = 24,
+        ResponseCacheRedisStall = 25,
     }
 
     impl Db {
@@ -2312,5 +2313,116 @@ mod redis_integration {
             "writes resume"
         );
         assert_eq!(keys_in_redis(&mut direct).await, 1);
+    }
+
+    /// A TCP relay to `target` that, once `stalled` is set, keeps its
+    /// connections open but forwards nothing more to `target`: a Redis that
+    /// stops answering without closing.
+    async fn spawn_stallable_proxy(target: String) -> (String, Arc<AtomicBool>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stalled = Arc::new(AtomicBool::new(false));
+        let flag = stalled.clone();
+        tokio::spawn(async move {
+            while let Ok((inbound, _)) = listener.accept().await {
+                let (target, stalled) = (target.clone(), flag.clone());
+                tokio::spawn(async move {
+                    let Ok(outbound) = tokio::net::TcpStream::connect(&target).await else {
+                        return;
+                    };
+                    let (mut from_client, mut to_client) = inbound.into_split();
+                    let (mut from_redis, mut to_redis) = outbound.into_split();
+                    tokio::spawn(async move {
+                        let _ = tokio::io::copy(&mut from_redis, &mut to_client).await;
+                    });
+                    let mut buf = vec![0u8; 64 * 1024];
+                    while let Ok(n @ 1..) = from_client.read(&mut buf).await {
+                        if !stalled.load(Ordering::Relaxed)
+                            && to_redis.write_all(&buf[..n]).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (format!("127.0.0.1:{}", addr.port()), stalled)
+    }
+
+    /// LAB-11758: with `op_timeout_ms` above cachekit's 5 s command timeout,
+    /// a write to a Redis connection that stays open but stops answering ends
+    /// in cachekit's timeout error, before `op_timeout`. fred still holds the
+    /// write until it closes the connection, so the write keeps its slot and
+    /// the next one is skipped: the connection is handed `CAP` values, no more.
+    #[tokio::test]
+    async fn response_cache_redis_stall_holds_slots_past_the_command_timeout() {
+        let Some(base) = test_redis_url() else {
+            return;
+        };
+        let target = base
+            .trim_start_matches("redis://")
+            .trim_end_matches('/')
+            .split('/')
+            .next()
+            .unwrap()
+            .to_string();
+        let (proxy_addr, stalled) = spawn_stallable_proxy(target).await;
+        let url = Db::ResponseCacheRedisStall.url(&format!("redis://{proxy_addr}"));
+        let mut direct = connect_and_flush(&Db::ResponseCacheRedisStall.url(&base)).await;
+        let op_timeout = Duration::from_secs(30);
+        let rc = ResponseCache::from_config(&ResponseCacheConfig {
+            clients: vec!["geo".to_string()],
+            backend: "redis".to_string(),
+            master_key: "ab".repeat(32),
+            ttl_secs: Some(60),
+            op_timeout_ms: Some(op_timeout.as_millis() as u64),
+            redis_url: Some(url),
+            api_key: None,
+            api_url: None,
+        })
+        .await
+        .expect("valid response_cache config")
+        .expect("allow-list is non-empty");
+        let rc = Arc::new(rc);
+        let surface = CacheSurface::Messages;
+        let entry = Arc::new(CachedResponse {
+            status: 200,
+            content_type: "application/json".to_string(),
+            body: vec![7u8; 1024],
+        });
+        let slots = ResponseCache::free_write_slots(&rc).expect("the Redis backend has slots");
+        let errors = || rc.errors_for(surface).load(Ordering::Relaxed);
+
+        rc.store("geo", &format!("{:064x}", 0), &entry, surface)
+            .await;
+        assert_eq!(rc.stores_for(surface).load(Ordering::Relaxed), 1);
+        assert_eq!(
+            rc.free_write_slots(),
+            Some(slots),
+            "a stored write frees its slot"
+        );
+
+        stalled.store(true, Ordering::Relaxed);
+        let sent = std::time::Instant::now();
+        let mut burst = tokio::task::JoinSet::new();
+        for i in 1..=2 * slots {
+            let (rc, entry) = (rc.clone(), entry.clone());
+            burst
+                .spawn(async move { rc.store("geo", &format!("{i:064x}"), &entry, surface).await });
+        }
+        burst.join_all().await;
+        assert!(
+            sent.elapsed() < op_timeout,
+            "cachekit's command timeout ended the writes, not op_timeout"
+        );
+        assert_eq!(errors(), 2 * slots as u64, "every stalled write fails open");
+        assert_eq!(
+            rc.free_write_slots(),
+            Some(0),
+            "writes that ended in the command timeout keep their slots"
+        );
+        let dbsize: u64 = redis::cmd("DBSIZE").query_async(&mut direct).await.unwrap();
+        assert_eq!(dbsize, 1, "no stalled write reached Redis");
     }
 }
