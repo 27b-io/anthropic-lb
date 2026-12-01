@@ -289,6 +289,38 @@ async fn health_status_matches_the_budget_status_header_rules() {
 }
 
 #[tokio::test]
+async fn health_is_exhausted_while_the_callers_utilization_limit_refuses_it() {
+    let state = health_state("http://127.0.0.1:9", |s| s.emergency_brake = false);
+    set_util(&state, 0, 0.65, 0.0).await;
+    set_util(&state, 1, 0.65, 0.0).await;
+    TestPolicy::clients(vec![
+        scoped_client(),
+        mk_client(WIDE, &test_key("wide"), &[]),
+        mk_client(OPS, &test_key("ops"), &[]),
+    ])
+    .operators(&[OPS])
+    .utilization_limits([(WIDE.to_string(), 0.6), (OPS.to_string(), 0.6)].into())
+    .swap_into(&state);
+    // The gate refuses every WIDE request: the view must agree.
+    let wide = state.caller(WIDE);
+    assert!(state.pre_request_gate("t", &wide, "").await.is_err());
+    let health = state.pool_health(&wide).await;
+    assert_eq!(
+        (health.endpoints.available, health.status),
+        (3, "exhausted")
+    );
+    // An operator bypasses the limit, so its view is the band.
+    let ops = state.caller(OPS);
+    assert!(state.pre_request_gate("t", &ops, "").await.is_ok());
+    assert_eq!(state.pool_health(&ops).await.status, "healthy");
+    // One endpoint under the limit relieves it, as it does in the gate.
+    set_util(&state, 1, 0.5, 0.0).await;
+    assert!(state.pre_request_gate("t", &wide, "").await.is_ok());
+    // Mean 0.575 is past 80% of the 0.6 limit: the header's upgrade applies.
+    assert_eq!(state.pool_health(&wide).await.status, "elevated");
+}
+
+#[tokio::test]
 async fn health_windows_count_a_reset_window_as_empty_and_report_the_earliest_reset() {
     let state = health_state("http://127.0.0.1:9", |_| {});
     let now = AppState::now_epoch();

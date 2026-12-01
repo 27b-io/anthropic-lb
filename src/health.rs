@@ -33,10 +33,12 @@ pub(crate) struct BudgetHealth {
 
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct EndpointCounts {
-    /// Endpoints the router would pick now: candidates (not hard-limited,
-    /// not circuit-broken, claim not rejected) that pass the healthy filter,
-    /// or, when none does, those with routing weight left, which the picker
-    /// degrades into. 0 exactly when the picker has nothing to serve with.
+    /// Candidates (not hard-limited, not circuit-broken, claim not rejected)
+    /// that pass the healthy filter, or, when none does, those with routing
+    /// weight left, which the picker degrades into. Counted pool-wide, not
+    /// per priority tier, and model-agnostic (endpoint `models` lists are not
+    /// applied), so it is not the picker's exact choice; the invariant is that
+    /// it is 0 exactly when the picker has nothing to serve with.
     pub(crate) available: usize,
     pub(crate) total: usize,
 }
@@ -89,14 +91,14 @@ impl WindowAcc {
 
 impl AppState {
     /// The health of `caller`'s routable set: its `allowed_endpoints` when
-    /// it has them, read through the picker's own predicate so the view and
-    /// the picker can never disagree, else every endpoint. Model-agnostic,
-    /// as the emergency brake is. OpenAI-protocol endpoints count towards
-    /// the endpoint totals but not the windows: they report no utilisation.
+    /// it has them, else every endpoint, read through the picker's own
+    /// filter (`reachable`) so both scope the same set. Model-agnostic, as
+    /// the emergency brake is. OpenAI-protocol endpoints count towards the
+    /// endpoint totals but not the windows: they report no utilisation.
     pub(crate) async fn pool_health(&self, caller: &Caller) -> PoolHealth {
         let now = Self::now_epoch();
         let allowed = caller.allowed_endpoints();
-        let routable = |i: EndpointIdx| allowed.is_none_or(|a| self.endpoint_named_in(a, i));
+        let routable = |i: EndpointIdx| self.reachable(allowed, i);
 
         let mut candidates = self.routing_candidates("", &[]).await;
         candidates.retain(|c| routable(c.endpoint));
@@ -131,7 +133,12 @@ impl AppState {
         let (five_hour, seven_day) = (five_hour.finish(), seven_day.finish());
 
         let emergency_brake = self.is_emergency_brake_active().await;
-        let status = if available == 0 || emergency_brake {
+        // The gate's own utilization-limit check (`pre_request_gate` step 2,
+        // model-agnostic here): while it refuses every request, the body
+        // must not say there is room. The limit itself is not disclosed.
+        let over_limit = caller.principal.role != Role::Operator
+            && self.check_utilization_limit(caller, "").await.is_err();
+        let status = if available == 0 || emergency_brake || over_limit {
             "exhausted"
         } else {
             health_status(binding_utilization(&five_hour, &seven_day), caller)

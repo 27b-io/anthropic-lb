@@ -925,19 +925,21 @@ endpoint, account or other client and reflects no upstream header.
 
 | Field | Meaning |
 |:------|:--------|
-| `status` | `healthy`, `elevated`, `critical` or `exhausted`. `exhausted` when `endpoints.available` is 0 or the emergency brake is active. Otherwise the `x-budget-status` bands applied to the more utilised of the two windows: below 0.70 `healthy`, below 0.85 `elevated`, below 0.95 `critical`, else `exhausted` (the header's `emergency`). The header's utilization-limit upgrade applies too: one band up once the value reaches 80% of the caller's `client_utilization_limits` entry. An operator sees the pool's band, where its header always reads `healthy` |
-| `endpoints.available` | Endpoints the router would pick now: not hard-limited (429 cooldown), not circuit-broken, weekly claim not rejected, and under `soft_limit` with routing weight left. When none is under `soft_limit`, the router degrades into the soft-limited ones that still have weight, so those are counted instead. `0` means a request would be refused for capacity |
+| `status` | `healthy`, `elevated`, `critical` or `exhausted`. `exhausted` when `endpoints.available` is 0, the emergency brake is active, or the caller has a `client_utilization_limits` entry and every Anthropic endpoint is at or over it (the gate then refuses each of its requests with `429`). Otherwise the `x-budget-status` bands applied to the more utilised of the two windows: below 0.70 `healthy`, below 0.85 `elevated`, below 0.95 `critical`, else `exhausted` (the header's `emergency`). The header's utilization-limit upgrade applies too: one band up once the value reaches 80% of the caller's `client_utilization_limits` entry. An operator sees the pool's band, where its header always reads `healthy` |
+| `endpoints.available` | Endpoints with room now: not hard-limited (429 cooldown), not circuit-broken, weekly claim not rejected, and under `soft_limit` with routing weight left. When none is under `soft_limit`, the soft-limited ones that still have weight are counted instead, since the router degrades into them. Counted across priority tiers and regardless of endpoint `models` lists, so it is not the router's exact choice for a given request; `0` means a request would be refused for capacity |
 | `endpoints.total` | Endpoints in the caller's routable set, OpenAI-protocol ones included |
 | `five_hour.utilization`, `seven_day.utilization` | Mean time-adjusted utilisation (0–1) of the routable Anthropic-protocol endpoints that report the window, as routing reads it (near-reset discount and status floors applied). A window that has already reset counts as 0. `null` when no endpoint reports it. OpenAI-protocol endpoints report no utilisation and are left out |
 | `five_hour.resets_at`, `seven_day.resets_at` | Earliest future reset among those endpoints, Unix seconds; `null` when none is known |
 | `emergency_brake` | Whether the emergency brake is refusing non-operator traffic. The brake reads the whole pool, not just the caller's set |
 | `budget` | The caller's daily token budget (`daily_limit`, `used_today`, `resets_at` = next UTC midnight, Unix seconds), or `null` when it has none |
 
-**Per-replica view.** Each replica answers from its own view of upstream
-utilisation, refreshed by the traffic and probes it handles; replicas are not
-aggregated, so two calls can land on replicas that disagree slightly. Redis
-syncs budgets and hard limits only; `budget.used_today` is this replica's copy
-of the shared counter, raised to the fleet-wide value on every sync pass.
+**Per-replica view.** Each replica answers from its own state; replicas are not
+aggregated at request time. With `redis_url`, rate info, hard limits and budgets
+sync across replicas (utilisation converges within about 30 s, most recent
+wins), so two calls landing on different replicas can disagree briefly;
+`budget.used_today` is this replica's copy of the shared counter, raised to the
+fleet-wide value on every sync pass. Without `redis_url`, each replica answers
+from the traffic and probes it alone has seen.
 
 **Polling.** Poll at most once a minute. Utilisation moves slowly between
 resets, and every call is an authenticated request that shares the
