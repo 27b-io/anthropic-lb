@@ -1052,6 +1052,7 @@ async fn forward_openai_compat_anthropic(
         };
         (compute_pressure_status(eff_util, caller), proxied_ctx)
     };
+    let pool = state.pool_headers(caller).await;
 
     // Non-2xx: log error detail, translate to OpenAI error format, return
     if !status.is_success() {
@@ -1144,10 +1145,13 @@ async fn forward_openai_compat_anthropic(
                 })
             };
 
-        let mut builder = Response::builder()
-            .status(StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY))
-            .header("content-type", "application/json")
-            .header("x-budget-status", budget_status);
+        let mut builder = with_pool_headers(
+            Response::builder()
+                .status(StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY))
+                .header("content-type", "application/json")
+                .header("x-budget-status", budget_status),
+            pool,
+        );
         for (name, value) in retry_hints {
             builder = builder.header(name, value);
         }
@@ -1323,16 +1327,19 @@ async fn forward_openai_compat_anthropic(
             .await;
         });
 
-        let response = Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "text/event-stream")
-            .header("cache-control", "no-cache")
-            .header("connection", "keep-alive")
-            .header("x-budget-status", budget_status)
-            .body(body)
-            .unwrap_or_else(|_| {
-                (StatusCode::INTERNAL_SERVER_ERROR, "response build error").into_response()
-            });
+        let response = with_pool_headers(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .header("cache-control", "no-cache")
+                .header("connection", "keep-alive")
+                .header("x-budget-status", budget_status),
+            pool,
+        )
+        .body(body)
+        .unwrap_or_else(|_| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "response build error").into_response()
+        });
         return ForwardOutcome::Done(Box::new(response));
     }
 
@@ -1393,16 +1400,19 @@ async fn forward_openai_compat_anthropic(
                     "code": null
                 }
             });
-            let response = Response::builder()
-                .status(StatusCode::BAD_GATEWAY)
-                .header("content-type", "application/json")
-                .header("x-budget-status", budget_status)
-                .body(Body::from(
-                    serde_json::to_vec(&openai_error).unwrap_or_default(),
-                ))
-                .unwrap_or_else(|_| {
-                    (StatusCode::INTERNAL_SERVER_ERROR, "response build error").into_response()
-                });
+            let response = with_pool_headers(
+                Response::builder()
+                    .status(StatusCode::BAD_GATEWAY)
+                    .header("content-type", "application/json")
+                    .header("x-budget-status", budget_status),
+                pool,
+            )
+            .body(Body::from(
+                serde_json::to_vec(&openai_error).unwrap_or_default(),
+            ))
+            .unwrap_or_else(|_| {
+                (StatusCode::INTERNAL_SERVER_ERROR, "response build error").into_response()
+            });
             return ForwardOutcome::Done(Box::new(response));
         }
     };
@@ -1433,16 +1443,19 @@ async fn forward_openai_compat_anthropic(
     )
     .await;
 
-    let response = Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "application/json")
-        .header("x-budget-status", budget_status)
-        .body(Body::from(
-            serde_json::to_vec(&openai_resp).unwrap_or_default(),
-        ))
-        .unwrap_or_else(|_| {
-            (StatusCode::INTERNAL_SERVER_ERROR, "response build error").into_response()
-        });
+    let response = with_pool_headers(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .header("x-budget-status", budget_status),
+        pool,
+    )
+    .body(Body::from(
+        serde_json::to_vec(&openai_resp).unwrap_or_default(),
+    ))
+    .unwrap_or_else(|_| {
+        (StatusCode::INTERNAL_SERVER_ERROR, "response build error").into_response()
+    });
     ForwardOutcome::Done(Box::new(response))
 }
 
@@ -1875,7 +1888,7 @@ pub(crate) async fn openai_chat_handler(
                 return model_unsupported_response(&model, true);
             }
         }
-        exhaustion_response(
+        let mut resp = exhaustion_response(
             &state,
             last_saw_transient,
             last_saw_529,
@@ -1883,7 +1896,9 @@ pub(crate) async fn openai_chat_handler(
             &model,
             FastRequest::STANDARD,
             caller.allowed_endpoints(),
-        )
+        );
+        resp.headers_mut().extend(state.pool_headers(&caller).await);
+        resp
     }
     .await;
 

@@ -1340,8 +1340,12 @@ pub(crate) async fn forward_anthropic(
         state.expose_upstream_ratelimit_headers,
     );
 
-    // Inject budget status header
-    let builder = builder.header("x-budget-status", budget_status);
+    // Inject budget status header, and the caller's pool view beside it
+    let pool = state.pool_headers(caller).await;
+    let builder = with_pool_headers(
+        builder.header("x-budget-status", budget_status),
+        pool.clone(),
+    );
 
     // Detect streaming from content-type
     let is_streaming = resp_headers
@@ -1493,10 +1497,13 @@ pub(crate) async fn forward_anthropic(
                 // the client's limit tracking stays consistent.
                 // Deliberately NOT content-length: the upstream's value describes
                 // the truncated body it promised, not our short JSON frame.
-                let mut err_builder = Response::builder()
-                    .status(StatusCode::BAD_GATEWAY)
-                    .header("content-type", "application/json")
-                    .header("x-budget-status", budget_status);
+                let mut err_builder = with_pool_headers(
+                    Response::builder()
+                        .status(StatusCode::BAD_GATEWAY)
+                        .header("content-type", "application/json")
+                        .header("x-budget-status", budget_status),
+                    pool,
+                );
                 if state.expose_upstream_ratelimit_headers {
                     for (k, v) in resp_headers.iter() {
                         if k.as_str().starts_with("anthropic-ratelimit-") {
@@ -2527,7 +2534,7 @@ pub(crate) async fn proxy_handler(
             return model_unsupported_response(&model, false);
         }
     }
-    exhaustion_response(
+    let mut resp = exhaustion_response(
         &state,
         last_saw_transient,
         last_saw_529,
@@ -2535,7 +2542,9 @@ pub(crate) async fn proxy_handler(
         &model,
         fast,
         caller.allowed_endpoints(),
-    )
+    );
+    resp.headers_mut().extend(state.pool_headers(&caller).await);
+    resp
     }
     .await;
 
