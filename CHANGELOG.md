@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.5](https://github.com/27b-io/anthropic-lb/compare/v0.4.4...v0.4.5) (2026-12-02)
+
+
+### Features
+
+* **LAB-13595:** x-alb-pool-* response headers with the caller's pool health ([#341](https://github.com/27b-io/anthropic-lb/issues/341)) ([71a00f6](https://github.com/27b-io/anthropic-lb/commit/71a00f63a2f20f24349a02fb1e7023df4eb9e623))
+
 ## [0.4.4](https://github.com/27b-io/anthropic-lb/compare/v0.4.3...v0.4.4) (2026-12-02)
 
 
