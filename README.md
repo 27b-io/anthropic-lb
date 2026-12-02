@@ -194,7 +194,7 @@ token = "sk-ant-api03-..."
 | `client_budgets` | `{name: tokens}` | `{}` | Daily token budget per client |
 | `client_utilization_limits` | `{name: f64}` | `{}` | Per-client utilization ceiling (0.0–1.0) |
 | `operators` | `Vec<String>` | `[]` | Client IDs that bypass all enforcement |
-| `admin_readers` | `Vec<String>` | `[]` | Client IDs granted `/_stats` + `/metrics` and nothing else — every `/v1` surface answers 403. The role for a scrape or a dashboard. Requires `[[clients]]`; a name in both `admin_readers` and `operators` is a startup error |
+| `admin_readers` | `Vec<String>` | `[]` | Client IDs granted `/_stats` + `/metrics` (and, like any credential, `GET /v1/lb/health`) — every proxied `/v1` surface answers 403. The role for a scrape or a dashboard. Requires `[[clients]]`; a name in both `admin_readers` and `operators` is a startup error |
 | `strategy` | `String` | `dynamic-capacity-v1` | Routing strategy (see note below) |
 | `emergency_threshold` | `f64` | `0.88` | Utilization threshold for emergency brake |
 | `redis_url` | `String?` | `None` | Redis/Valkey URL for distributed state |
@@ -346,7 +346,7 @@ Per-client token usage and budget status appear in `/_stats`.
 
 A request for a model outside the list is rejected with **403** — a policy denial, distinct from the 429s that mean "capacity, try later" — and counted as `anthropic_client_model_denied_total{client,model}`. Operators bypass it, as they do every other gate check. The check sits in `pre_request_gate`, which both `/v1/messages` and `/v1/chat/completions` route through, so it covers both surfaces.
 
-To deny a client every model, set `models = [""]`. The single empty pattern matches no model, so every `/v1` request from that client gets 403 while its credential still authenticates — useful for a principal that should only read the admin surfaces. Do not write `models = []` for this: `[]`, like an omitted `models`, allows all models.
+To deny a client every model, set `models = [""]`. The single empty pattern matches no model, so every proxied `/v1` request from that client gets 403 while its credential still authenticates (`GET /v1/lb/health` still answers) — useful for a principal that should only read the admin surfaces. Do not write `models = []` for this: `[]`, like an omitted `models`, allows all models.
 
 It **fails closed** on a model it cannot read. The proxy takes the model from the top-level `model` key of a JSON body; a multipart upload, or a route that nests the model elsewhere (`/v1/messages/batches` puts it under `requests[].params.model`), yields no model — and a client that has an allow-list is then denied rather than waved through. Clients with no allow-list are unaffected. Any other body that does not parse is refused before this check (see §Credential-path hardening).
 
@@ -403,7 +403,7 @@ Every install logs the document's exact bytes as base64, with its version and di
 | **Per-client keys** | `[[clients]]` | Requires a per-client credential; identity = the credential (401) | **startup error** (unless `allow_unauthenticated`) |
 | **Proxy key** (legacy) | `proxy_key = "<64 hex>"` | Requires a single shared `x-api-key` (401) | **startup error** (unless `allow_unauthenticated`) |
 | **Admin surfaces** | `operators = ["ops"]` | `/_stats` + `/metrics` need an operator credential (401/403) | no one can read them under `[[clients]]` |
-| **Read-only principal** | `admin_readers = ["vmagent"]` | Same two surfaces, `/v1` answers 403 | scrapes need an operator key, which bypasses every limit |
+| **Read-only principal** | `admin_readers = ["vmagent"]` | Same two surfaces plus `GET /v1/lb/health`; every proxied `/v1` route answers 403 | scrapes need an operator key, which bypasses every limit |
 | **Failed-auth throttle** | `auth_failure_limit` / `auth_failure_window_secs` | Further invalid credentials get 429 + `retry-after` per client IP after repeated failures; valid credentials always pass | on (10 / 300s) |
 | **Trusted proxies** | `trusted_proxies = ["192.0.2.0/24"]` | Real client IP recovered from `x-forwarded-for` behind a listed LB | header ignored |
 | **Caller-identity privacy** | `forward_caller_identity = false` | Caller IP and `x-client-id`/`x-agent-id`/`x-session-id` headers dropped before the upstream request | **stripped** |
@@ -418,7 +418,7 @@ IP check runs first, then the credential check; failed credentials are subject t
 
 `/_stats` disclosures are a reconnaissance report for anyone planning to spend the pool: raw `client_id`s, agent/session prefixes, models, **endpoint account names**, token counts, per-account utilisation and budgets. So under `[[clients]]` both `/_stats` and `/metrics` answer only to a client named in `operators` or `admin_readers` — unauthenticated gets `401`, a valid credential in neither list gets `403`. Under legacy `proxy_key` the (single) key holder is the operator by construction. Under `allow_unauthenticated` both surfaces serve, and unauthenticated access logs at `warn` — rate-limited to once per route per 5 minutes, so the open posture stays visible without a per-scrape firehose.
 
-**Give a scrape `admin_readers`, not `operators`.** The two roles reach the same two surfaces, but `operators` also bypasses the model allow-list, the daily budget, the utilization ceiling and the emergency brake — so a monitoring credential handed out as an operator is unmetered authority to spend the pool, and any `client_budgets` entry written for that name is dead config the gate never reads. An `admin_readers` principal gets `403` on every `/v1` surface before endpoint selection, so it cannot reach an upstream at all. Use it for Prometheus/vmagent, uptime checks and Grafana datasources; keep `operators` for the human who genuinely needs the bypass. A name may appear in one list or the other, never both, and `admin_readers` requires `[[clients]]` — under legacy `proxy_key` there is no per-principal identity to scope, so configuring it is a startup error rather than a control that quietly does nothing.
+**Give a scrape `admin_readers`, not `operators`.** The two roles reach the same two surfaces, but `operators` also bypasses the model allow-list, the daily budget, the utilization ceiling and the emergency brake — so a monitoring credential handed out as an operator is unmetered authority to spend the pool, and any `client_budgets` entry written for that name is dead config the gate never reads. An `admin_readers` principal gets `403` on every proxied `/v1` surface before endpoint selection, so it cannot reach an upstream at all; it can read `GET /v1/lb/health`, which forwards nothing. Use it for Prometheus/vmagent, uptime checks and Grafana datasources; keep `operators` for the human who genuinely needs the bypass. A name may appear in one list or the other, never both, and `admin_readers` requires `[[clients]]` — under legacy `proxy_key` there is no per-principal identity to scope, so configuring it is a startup error rather than a control that quietly does nothing.
 
 ### Real client IP behind a load balancer
 
@@ -887,6 +887,7 @@ per-client counters.
 |:------|:-------|:------------|
 | `/*` | Any | Proxied to upstream Anthropic API |
 | `/v1/chat/completions` | POST | OpenAI-compatible → Anthropic translation |
+| `/v1/lb/health` | GET | Pool health for the caller's routable endpoints — any client key (see below) |
 | `/_stats` | GET | JSON stats (utilization, tokens, budgets, live sessions) |
 | `/metrics` | GET | Prometheus-format metrics |
 
@@ -894,6 +895,55 @@ All endpoints are gated by `[[clients]]` (or legacy `proxy_key`) and
 `allowed_ips`. `/_stats` and `/metrics` are **operator- and reader-scoped**: under
 `[[clients]]` they require a credential whose name is in `operators` or `admin_readers`
 (401 unauthenticated / 403 for any other client — see §Security).
+
+### Pool health (`GET /v1/lb/health`)
+
+A cheap JSON read a client can poll to decide when to schedule work, before it
+spends a token. The proxy answers it itself; it is never forwarded upstream,
+and a call never counts against the caller's daily budget or token usage.
+
+**Auth.** Any valid credential gets `200`: a client key, an operator key or an
+`admin_readers` key, sent as `x-api-key` or as `Authorization: Bearer`. No key
+or a bad key gets `401`, counted in `anthropic_auth_failures_total{route="health"}`
+and throttled like any other failed auth. `allowed_ips` applies. It sits under
+`/v1/` so an edge that passes only the API prefix still reaches it.
+
+**Scope.** The view covers the endpoints the caller can be routed to: its
+`allowed_endpoints` when it has any, otherwise every endpoint. It names no
+endpoint, account or other client and reflects no upstream header.
+
+```json
+{
+  "status": "elevated",
+  "endpoints": { "available": 3, "total": 4 },
+  "five_hour": { "utilization": 0.74, "resets_at": 1764590400 },
+  "seven_day": { "utilization": 0.41, "resets_at": 1764892800 },
+  "emergency_brake": false,
+  "budget": { "daily_limit": 5000000, "used_today": 1250000, "resets_at": 1764633600 }
+}
+```
+
+| Field | Meaning |
+|:------|:--------|
+| `status` | `healthy`, `elevated`, `critical` or `exhausted`. `exhausted` when `endpoints.available` is 0, the emergency brake is active, or the caller has a `client_utilization_limits` entry and every Anthropic endpoint is at or over it (the gate then refuses each of its requests with `429`). Otherwise the `x-budget-status` bands applied to the more utilised of the two windows: below 0.70 `healthy`, below 0.85 `elevated`, below 0.95 `critical`, else `exhausted` (the header's `emergency`). The header's utilization-limit upgrade applies too: one band up once the value reaches 80% of the caller's `client_utilization_limits` entry. An operator sees the pool's band, where its header always reads `healthy` |
+| `endpoints.available` | Endpoints with room now: not hard-limited (429 cooldown), not circuit-broken, weekly claim not rejected, and under `soft_limit` with routing weight left. When none is under `soft_limit`, the soft-limited ones that still have weight are counted instead, since the router degrades into them. Counted across priority tiers and regardless of endpoint `models` lists, so it is not the router's exact choice for a given request; `0` means a request would be refused for capacity |
+| `endpoints.total` | Endpoints in the caller's routable set, OpenAI-protocol ones included |
+| `five_hour.utilization`, `seven_day.utilization` | Mean time-adjusted utilisation (0–1) of the routable Anthropic-protocol endpoints that report the window, as routing reads it (near-reset discount and status floors applied). A window that has already reset counts as 0. `null` when no endpoint reports it. OpenAI-protocol endpoints report no utilisation and are left out |
+| `five_hour.resets_at`, `seven_day.resets_at` | Earliest future reset among those endpoints, Unix seconds; `null` when none is known |
+| `emergency_brake` | Whether the emergency brake is refusing non-operator traffic. The brake reads the whole pool, not just the caller's set |
+| `budget` | The caller's daily token budget (`daily_limit`, `used_today`, `resets_at` = next UTC midnight, Unix seconds), or `null` when it has none |
+
+**Per-replica view.** Each replica answers from its own state; replicas are not
+aggregated at request time. With `redis_url`, rate info, hard limits and budgets
+sync across replicas (utilisation converges within about 30 s, most recent
+wins), so two calls landing on different replicas can disagree briefly;
+`budget.used_today` is this replica's copy of the shared counter, raised to the
+fleet-wide value on every sync pass. Without `redis_url`, each replica answers
+from the traffic and probes it alone has seen.
+
+**Polling.** Poll at most once a minute. Utilisation moves slowly between
+resets, and every call is an authenticated request that shares the
+failed-auth throttle with the rest of the proxy.
 
 ### Session context-window visibility
 

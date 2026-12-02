@@ -1223,7 +1223,11 @@ impl AppState {
     /// Returns Err(retry_after_secs) if all endpoints exceed the limit.
     /// OpenAI endpoints carry no rate-limit data and are skipped — they neither
     /// gate nor relieve the limit (mirrors `is_emergency_brake_active`).
-    async fn check_utilization_limit(&self, caller: &Caller, model: &str) -> Result<(), u64> {
+    pub(crate) async fn check_utilization_limit(
+        &self,
+        caller: &Caller,
+        model: &str,
+    ) -> Result<(), u64> {
         let Some(limit) = caller.utilization_limit() else {
             return Ok(()); // no limit configured
         };

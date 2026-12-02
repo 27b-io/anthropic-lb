@@ -1967,7 +1967,7 @@ impl AppState {
 
     /// Whether a caller with `allowed_endpoints` of `allowed` (`None` = no
     /// list) can be routed to endpoint `i`: the picker's own filter.
-    fn reachable(&self, allowed: Option<&[String]>, i: EndpointIdx) -> bool {
+    pub(crate) fn reachable(&self, allowed: Option<&[String]>, i: EndpointIdx) -> bool {
         allowed.is_none_or(|a| self.endpoint_named_in(a, i))
     }
 

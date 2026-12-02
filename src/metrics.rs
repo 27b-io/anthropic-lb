@@ -195,6 +195,7 @@ fn route_label(path: &str) -> &'static str {
         "/v1/chat/completions" => "/v1/chat/completions",
         "/_stats" => "/_stats",
         "/metrics" => "/metrics",
+        HEALTH_ROUTE => HEALTH_ROUTE,
         _ => "other",
     }
 }
