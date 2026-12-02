@@ -100,8 +100,12 @@ impl cachekit::backend::Backend for TimingOutBackend {
     }
 }
 
-/// Backend where every operation hangs well past any op timeout (AC10).
-struct SlowBackend;
+/// Backend where every operation hangs well past any op timeout (AC10), and
+/// which counts the writes that reach it.
+#[derive(Default)]
+struct SlowBackend {
+    sets: AtomicU64,
+}
 
 #[async_trait::async_trait]
 impl cachekit::backend::Backend for SlowBackend {
@@ -115,6 +119,7 @@ impl cachekit::backend::Backend for SlowBackend {
         _value: Vec<u8>,
         _ttl: Option<Duration>,
     ) -> Result<(), cachekit::BackendError> {
+        self.sets.fetch_add(1, Ordering::Relaxed);
         tokio::time::sleep(Duration::from_secs(30)).await;
         Ok(())
     }
@@ -650,7 +655,7 @@ async fn response_cache_fails_open_on_backend_error() {
 // completes promptly with a normal proxied response.
 #[tokio::test]
 async fn response_cache_fails_open_on_slow_backend() {
-    let backend = std::sync::Arc::new(SlowBackend);
+    let backend = std::sync::Arc::new(SlowBackend::default());
     let (url, hits) = spawn_flaky_upstream(0, ANTHROPIC_OK_BODY).await;
     let rc = test_response_cache(backend, &["geo"], 50);
     let state = Arc::new(AppState {
@@ -868,11 +873,8 @@ async fn response_cache_metrics_absent_without_config() {
 async fn response_cache_write_slots_bound_timed_out_writes() {
     let op_timeout = Duration::from_millis(50);
     let hold = Duration::from_millis(400);
-    let mut rc = test_response_cache(
-        Arc::new(SlowBackend),
-        &["geo"],
-        op_timeout.as_millis() as u64,
-    );
+    let backend = Arc::new(SlowBackend::default());
+    let mut rc = test_response_cache(backend.clone(), &["geo"], op_timeout.as_millis() as u64);
     rc.write_slots = Some(WriteSlots::new(hold));
     let rc = Arc::new(rc);
     let surface = CacheSurface::Messages;
@@ -893,11 +895,11 @@ async fn response_cache_write_slots_bound_timed_out_writes() {
     assert_eq!(free(), 0, "timed-out writes keep their slots");
     assert_eq!(errors(), WriteSlots::CAP as u64, "each timed out");
 
-    let sent = std::time::Instant::now();
     rc.store("geo", "refused", &entry, surface).await;
-    assert!(
-        sent.elapsed() < op_timeout,
-        "a write with no slot is skipped at once, not sent"
+    assert_eq!(
+        backend.sets.load(Ordering::Relaxed),
+        WriteSlots::CAP as u64,
+        "a write with no slot is skipped, not sent"
     );
     assert_eq!(
         errors(),
@@ -943,7 +945,7 @@ async fn response_cache_write_slots_hold_on_the_backend_command_timeout() {
 // every other client, so a cancelled write frees its slot at once.
 #[tokio::test]
 async fn response_cache_write_slots_free_when_the_request_is_cancelled() {
-    let mut rc = test_response_cache(Arc::new(SlowBackend), &["geo"], 30_000);
+    let mut rc = test_response_cache(Arc::new(SlowBackend::default()), &["geo"], 30_000);
     rc.write_slots = Some(WriteSlots::new(Duration::from_secs(3600)));
     let rc = Arc::new(rc);
     let free = || rc.write_slots.as_ref().unwrap().free.available_permits();

@@ -2317,16 +2317,20 @@ mod redis_integration {
 
     /// A TCP relay to `target` that, once `stalled` is set, keeps its
     /// connections open but forwards nothing more to `target`: a Redis that
-    /// stops answering without closing.
-    async fn spawn_stallable_proxy(target: String) -> (String, Arc<AtomicBool>) {
+    /// stops answering without closing. `swallowed` collects what the
+    /// clients sent meanwhile.
+    async fn spawn_stallable_proxy(
+        target: String,
+    ) -> (String, Arc<AtomicBool>, Arc<std::sync::Mutex<Vec<u8>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let stalled = Arc::new(AtomicBool::new(false));
-        let flag = stalled.clone();
+        let swallowed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (flag, sink) = (stalled.clone(), swallowed.clone());
         tokio::spawn(async move {
             while let Ok((inbound, _)) = listener.accept().await {
-                let (target, stalled) = (target.clone(), flag.clone());
+                let (target, stalled, sink) = (target.clone(), flag.clone(), sink.clone());
                 tokio::spawn(async move {
                     let Ok(outbound) = tokio::net::TcpStream::connect(&target).await else {
                         return;
@@ -2338,16 +2342,16 @@ mod redis_integration {
                     });
                     let mut buf = vec![0u8; 64 * 1024];
                     while let Ok(n @ 1..) = from_client.read(&mut buf).await {
-                        if !stalled.load(Ordering::Relaxed)
-                            && to_redis.write_all(&buf[..n]).await.is_err()
-                        {
+                        if stalled.load(Ordering::Relaxed) {
+                            sink.lock().unwrap().extend_from_slice(&buf[..n]);
+                        } else if to_redis.write_all(&buf[..n]).await.is_err() {
                             return;
                         }
                     }
                 });
             }
         });
-        (format!("127.0.0.1:{}", addr.port()), stalled)
+        (format!("127.0.0.1:{}", addr.port()), stalled, swallowed)
     }
 
     /// LAB-11758: with `op_timeout_ms` above cachekit's 5 s command timeout,
@@ -2367,7 +2371,7 @@ mod redis_integration {
             .next()
             .unwrap()
             .to_string();
-        let (proxy_addr, stalled) = spawn_stallable_proxy(target).await;
+        let (proxy_addr, stalled, swallowed) = spawn_stallable_proxy(target).await;
         let url = Db::ResponseCacheRedisStall.url(&format!("redis://{proxy_addr}"));
         let mut direct = connect_and_flush(&Db::ResponseCacheRedisStall.url(&base)).await;
         let op_timeout = Duration::from_secs(30);
@@ -2422,6 +2426,15 @@ mod redis_integration {
             Some(0),
             "writes that ended in the command timeout keep their slots"
         );
+        // The stalled connection was handed exactly the writes that took a
+        // slot: each is one RESP `SET` bulk string in what the relay swallowed.
+        let sets_sent = swallowed
+            .lock()
+            .unwrap()
+            .windows(9)
+            .filter(|w| w.eq_ignore_ascii_case(b"$3\r\nSET\r\n"))
+            .count();
+        assert_eq!(sets_sent, slots, "only the writes with a slot were sent");
         let dbsize: u64 = redis::cmd("DBSIZE").query_async(&mut direct).await.unwrap();
         assert_eq!(dbsize, 1, "no stalled write reached Redis");
     }

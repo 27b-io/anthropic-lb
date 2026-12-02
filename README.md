@@ -1486,22 +1486,24 @@ request proceeds upstream exactly as if the cache did not exist. With
   (logged at error level, and no `anthropic_response_cache_*` series appear)
   until the next restart.
 - A connection dropped mid-run reconnects on its own, with backoff up to 30 s.
-  While it is down, every operation is refused at once and counts as an
-  error: none is queued in memory, and none is replayed once Redis is back.
-  `redis_url` must start with `redis://` or `rediss://`; a cluster or
-  sentinel URL is refused.
-- A connection with a reply pending for more than 5 s is closed and
-  re-established, within a further 4 s. Until then operations are still
-  written to it and time out at `op_timeout_ms`, and the Redis driver keeps
-  each one in memory, entry included; most fail when it closes, but some can
-  reach Redis after the reconnect. So a write needs one of 16 slots: a write
-  that times out, at `op_timeout_ms` or at the driver's own 5 s command
-  timeout when `op_timeout_ms` is the longer, keeps its slot for 10 s, and a
-  write with no free slot is skipped and counts as an error. A stalled connection is handed at most 16
-  entries per 10 s, plus any write whose request was cancelled inside its
-  `op_timeout_ms`: that one frees its slot at once, so a client that
-  disconnects cannot hold up other clients' writes. On a healthy Redis this
-  also means a 17th concurrent write is skipped. Reads take no slot.
+  While it is down, every operation that reaches the Redis backend is refused
+  at once and counts as an error: none is queued in memory, and none is
+  replayed once Redis is back. An entry still in the in-process L1 is served
+  as a hit without reaching Redis. `redis_url` must start with `redis://` or
+  `rediss://`; a cluster or sentinel URL is refused.
+- A connection with a reply pending for more than 5 s is closed, within a
+  further 4 s, and then reconnects like a dropped one. Until it is closed,
+  operations are still written to it and time out, at `op_timeout_ms` or at
+  the driver's own 5 s command timeout, whichever comes first, and the Redis
+  driver keeps each one in memory, entry included; most fail when it closes,
+  but some can reach Redis after the reconnect. So a write needs one of 16
+  slots: a write that times out, either way, keeps its slot for 10 s, and a
+  write with no free slot is skipped and counts as an error. A stalled
+  connection is handed at most 16 entries per 10 s, plus any write whose
+  request was cancelled before it timed out: that one frees its slot at once,
+  so a client that disconnects cannot hold up other clients' writes. On a
+  healthy Redis this also means a 17th concurrent write is skipped. Reads
+  take no slot.
 
 Hit / miss / store / error counters are exposed on `/metrics`, one series per endpoint
 (`anthropic_response_cache_*_total{surface="messages"}` and
