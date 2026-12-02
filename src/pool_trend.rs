@@ -3,8 +3,9 @@ use crate::*;
 // ── Pool trend: 7-day headroom and burn pace ────────────────────────
 //
 // The `seven_day` figures `pool_health` adds to the health body and the
-// `x-alb-pool-*` headers, in account-weeks: one account spent from 0 to the
-// `soft_limit` ceiling is one account-week. They sum RAW `utilization_7d`
+// `x-alb-pool-*` headers, in account-weeks: one account's whole weekly quota
+// (utilisation 0 to 1) is one account-week, of which each account can route
+// up to the `soft_limit` ceiling. They sum RAW `utilization_7d`
 // clamped at the ceiling, unlike the window's `utilization`, which is a mean
 // of time-adjusted values: the ceiling is where an account leaves the healthy
 // set, so usage past it is no routable headroom.
@@ -188,6 +189,9 @@ pub(crate) struct TrendAcc {
 
 impl TrendAcc {
     /// Fold endpoint `i`'s reading. An endpoint with none is not in the set.
+    /// A reading whose reset has passed still counts as read, as `/metrics`
+    /// exports it, until the account's next response or probe evicts the
+    /// expired claim; only `refill_24h` skips a past reset.
     pub(crate) fn add(&mut self, i: EndpointIdx, reading: Option<Reading>, now: u64, ceiling: f64) {
         let Some(Reading { u, reset }) = reading else {
             return;
