@@ -968,9 +968,9 @@ not the pool's. Read a utilisation next to its reset: an account about to
 refill is drained first, so a high figure with a near reset is not a shortage.
 The per-replica caveat above applies: each replica computes the headers from
 its own state, so two responses served by different replicas can disagree
-briefly. An edge
-proxy in front of the LB that allow-lists the headers it passes on error
-responses drops these on a `5xx`.
+briefly. Some edge
+proxies in front of the LB, such as a Cloudflare Worker that allow-lists the
+headers it passes on error responses, drop these on a `5xx`.
 
 **Polling.** Poll at most once a minute. Utilisation moves slowly between
 resets, and every call is an authenticated request that shares the
