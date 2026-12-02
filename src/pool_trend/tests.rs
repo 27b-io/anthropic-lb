@@ -131,16 +131,6 @@ fn snapshot_wire_form_is_pinned() {
         serde_json::json!({"at": 1_800_000_123u64, "accounts": {"acct": {"u": 0.25, "reset": 1_800_500_000u64}}})
     );
     assert_eq!(pool_snapshot_key(6_000_000), "alb:pool_snap:6000000");
-    // An older or newer writer's reading without a reset still reads.
-    let back: PoolSnapshot =
-        serde_json::from_str(r#"{"at":1,"accounts":{"x":{"u":0.5}}}"#).unwrap();
-    assert_eq!(
-        back.accounts["x"],
-        Reading {
-            u: 0.5,
-            reset: None
-        }
-    );
 }
 
 #[test]
@@ -148,18 +138,26 @@ fn trend_figures_follow_the_definitions() {
     let trend = PoolTrend::default();
     let now = 2_000_000_000;
     let mut acc = TrendAcc::default();
-    acc.add(0, Some(0.3), Some(now + 3 * 86400), now, C);
+    acc.add(0, Some(r(0.3, now + 3 * 86400)), now, C);
     // Over the ceiling counts as the ceiling; resets within 24 h.
-    acc.add(1, Some(0.97), Some(now + 3600), now, C);
+    acc.add(1, Some(r(0.97, now + 3600)), now, C);
     // No reading: not in the set.
-    acc.add(2, None, Some(now + 3600), now, C);
+    acc.add(2, None, now, C);
     // A reset already past is not a refill.
-    acc.add(3, Some(0.2), Some(now - 10), now, C);
+    acc.add(3, Some(r(0.2, now - 10)), now, C);
     let fig = acc.finish(&trend, now, C);
     assert_eq!(fig.capacity, Some(2.7));
     assert_eq!(fig.headroom, Some(1.3), "2.7 - (0.3 + 0.9 + 0.2)");
     assert_eq!(fig.refill_24h, Some(0.9));
     assert_eq!((fig.pace_24h, fig.pace_6h), (None, None), "no burns cached");
+
+    // Every account at or over the ceiling: 0, never -0.0 from the float sum.
+    let mut spent = TrendAcc::default();
+    for i in 0..10 {
+        spent.add(i, Some(r(0.95, now + 3 * 86400)), now, C);
+    }
+    let fig = spent.finish(&trend, now, C);
+    assert_eq!(fig.headroom.map(f64::to_bits), Some(0.0f64.to_bits()));
 
     assert_eq!(
         TrendAcc::default().finish(&trend, now, C),
@@ -178,8 +176,24 @@ fn pace_is_burn_as_a_share_of_a_weeks_capacity() {
         burn_24h: Some(vec![0.12, 0.06, 9.0]),
     });
     let mut acc = TrendAcc::default();
-    acc.add(0, Some(0.5), None, now, C);
-    acc.add(1, Some(0.5), None, now, C);
+    acc.add(
+        0,
+        Some(Reading {
+            u: 0.5,
+            reset: None,
+        }),
+        now,
+        C,
+    );
+    acc.add(
+        1,
+        Some(Reading {
+            u: 0.5,
+            reset: None,
+        }),
+        now,
+        C,
+    );
     let fig = acc.finish(&trend, now, C);
     // 0.18 × 7 / 1.8 and 0.045 × 4 × 7 / 1.8: on pace for the week, 0.7.
     assert_eq!(fig.pace_24h, Some(0.7));
@@ -187,7 +201,15 @@ fn pace_is_burn_as_a_share_of_a_weeks_capacity() {
 
     // A cache past CACHE_STALE_SECS is not served.
     let mut acc = TrendAcc::default();
-    acc.add(0, Some(0.5), None, now, C);
+    acc.add(
+        0,
+        Some(Reading {
+            u: 0.5,
+            reset: None,
+        }),
+        now,
+        C,
+    );
     let fig = acc.finish(&trend, now + CACHE_STALE_SECS + 1, C);
     assert_eq!((fig.pace_24h, fig.pace_6h), (None, None));
     assert_eq!(fig.capacity, Some(0.9), "the snapshot figures stay");

@@ -32,14 +32,26 @@ pub(crate) const BURN_6H_SECS: u64 = 6 * 3600;
 pub(crate) const BURN_24H_SECS: u64 = 24 * 3600;
 /// Accounts whose reset is this close count towards `refill_24h`.
 const REFILL_SECS: u64 = 24 * 3600;
+const DAY_SECS: f64 = 86_400.0;
 const WEEK_DAYS: f64 = 7.0;
 
 /// One account's 7-day reading: raw utilisation and reset (Unix seconds).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Reading {
     pub(crate) u: f64,
-    #[serde(default)]
     pub(crate) reset: Option<u64>,
+}
+
+impl Reading {
+    /// The raw all-traffic 7-day utilisation and the 7-day reset, as
+    /// `/metrics` exports them, so the figures match what is graphed from
+    /// it. The Fable band is not an all-traffic claim and never moves it.
+    pub(crate) fn of(info: &RateLimitInfo) -> Option<Self> {
+        info.utilization_7d.map(|u| Reading {
+            u,
+            reset: info.reset_7d,
+        })
+    }
 }
 
 /// Every account's reading at `at` (Unix seconds), keyed by endpoint name,
@@ -78,9 +90,16 @@ pub(crate) fn account_burn(now: Reading, then: Option<Reading>, window: u64, cei
     }
 }
 
+/// Where a window's opening snapshot may sit: `[now - window - 1h,
+/// now - window]`, Unix seconds.
+fn window_start(now: u64, window: u64) -> Option<std::ops::RangeInclusive<u64>> {
+    let end = now.checked_sub(window)?;
+    Some(end.saturating_sub(WINDOW_LOOKBACK_SECS)..=end)
+}
+
 /// Every endpoint's burn over `window`, by endpoint index, against the
-/// latest snapshot in `[now - window - 1h, now - window]`. None when there
-/// is no such snapshot: the window cannot be measured yet.
+/// latest snapshot in `window_start`. None when there is no such snapshot:
+/// the window cannot be measured yet.
 pub(crate) fn window_burns(
     readings: &[(&str, Option<Reading>)],
     snapshots: &[PoolSnapshot],
@@ -88,11 +107,10 @@ pub(crate) fn window_burns(
     window: u64,
     ceiling: f64,
 ) -> Option<Vec<f64>> {
-    let end = now.checked_sub(window)?;
-    let start = end.saturating_sub(WINDOW_LOOKBACK_SECS);
+    let range = window_start(now, window)?;
     let opening = snapshots
         .iter()
-        .filter(|s| (start..=end).contains(&s.at))
+        .filter(|s| range.contains(&s.at))
         .max_by_key(|s| s.at)?;
     Some(
         readings
@@ -119,9 +137,6 @@ pub(crate) struct PoolTrend {
     cache: Mutex<Option<BurnCache>>,
     /// Unix seconds of the last refresh attempt.
     last_refresh: AtomicU64,
-    /// The last bucket this instance saw a snapshot stored for, by itself or
-    /// another instance; 0 before the first.
-    last_snapshot_bucket: AtomicU64,
 }
 
 impl PoolTrend {
@@ -172,17 +187,9 @@ pub(crate) struct TrendAcc {
 }
 
 impl TrendAcc {
-    /// Fold endpoint `i`'s raw 7-day utilisation and reset. An endpoint
-    /// with no reading is not in the set.
-    pub(crate) fn add(
-        &mut self,
-        i: EndpointIdx,
-        u: Option<f64>,
-        reset: Option<u64>,
-        now: u64,
-        ceiling: f64,
-    ) {
-        let Some(u) = u else {
+    /// Fold endpoint `i`'s reading. An endpoint with none is not in the set.
+    pub(crate) fn add(&mut self, i: EndpointIdx, reading: Option<Reading>, now: u64, ceiling: f64) {
+        let Some(Reading { u, reset }) = reading else {
             return;
         };
         let clamped = u.min(ceiling);
@@ -195,18 +202,21 @@ impl TrendAcc {
 
     pub(crate) fn finish(self, trend: &PoolTrend, now: u64, ceiling: f64) -> SevenDayTrend {
         let capacity = ceiling * self.members.len() as f64;
-        if self.members.is_empty() || capacity <= 0.0 {
+        if capacity <= 0.0 {
             return SevenDayTrend::default();
         }
         let (burn_6h, burn_24h) = trend.burns(&self.members, now);
+        // A window's burn scaled to a day, then to a week of capacity.
         let pace =
-            |burn: f64, windows_per_day: f64| round2(burn * windows_per_day * WEEK_DAYS / capacity);
+            |burn: f64, window: u64| round2(burn * DAY_SECS / window as f64 * WEEK_DAYS / capacity);
         SevenDayTrend {
             capacity: Some(round1(capacity)),
-            headroom: Some(round1(capacity - self.used)),
+            // Never below 0 by construction; the floor stops a float sum of
+            // N clamped accounts that lands a hair over c·N from reading -0.0.
+            headroom: Some(round1((capacity - self.used).max(0.0))),
             refill_24h: Some(round1(self.refill)),
-            pace_24h: burn_24h.map(|b| pace(b, 1.0)),
-            pace_6h: burn_6h.map(|b| pace(b, 4.0)),
+            pace_24h: burn_24h.map(|b| pace(b, BURN_24H_SECS)),
+            pace_6h: burn_6h.map(|b| pace(b, BURN_6H_SECS)),
         }
     }
 }
@@ -227,11 +237,7 @@ impl AppState {
         let mut out = Vec::with_capacity(self.endpoints.len());
         for ep in &self.endpoints {
             let reading = if ep.has_own_rate_state() {
-                let info = ep.rate_info.read().await;
-                info.utilization_7d.map(|u| Reading {
-                    u,
-                    reset: info.reset_7d,
-                })
+                Reading::of(&*ep.rate_info.read().await)
             } else {
                 None
             };
@@ -257,47 +263,41 @@ impl AppState {
     /// bucket's snapshot unless one is already stored, then recompute the
     /// burns. At most once per `REFRESH_SECS`; a no-op without a coordination
     /// store. A failed read keeps the old cache, which goes stale on its own.
+    /// A clock that steps back does not hold the refresh off.
     pub(crate) async fn refresh_pool_trend(&self, now: u64) {
         let Some(redis) = self.coordination_redis() else {
             return;
         };
         let last = self.pool_trend.last_refresh.load(Ordering::Relaxed);
-        // A clock that steps back does not hold the refresh off.
-        if last != 0 && (last..last.saturating_add(REFRESH_SECS)).contains(&now) {
+        if (last..last.saturating_add(REFRESH_SECS)).contains(&now) {
             return;
         }
         self.pool_trend.last_refresh.store(now, Ordering::Relaxed);
 
-        let bucket = now / SNAPSHOT_BUCKET_SECS;
-        if self.pool_trend.last_snapshot_bucket.load(Ordering::Relaxed) != bucket {
-            self.write_pool_snapshot(redis, now, bucket).await;
-        }
+        self.write_pool_snapshot(redis, now).await;
 
         let keys: Vec<String> = [BURN_6H_SECS, BURN_24H_SECS]
-            .iter()
-            .filter_map(|w| now.checked_sub(*w))
-            .flat_map(|end| {
-                let start = end.saturating_sub(WINDOW_LOOKBACK_SECS);
-                (start / SNAPSHOT_BUCKET_SECS..=end / SNAPSHOT_BUCKET_SECS).map(pool_snapshot_key)
+            .into_iter()
+            .filter_map(|w| window_start(now, w))
+            .flat_map(|r| {
+                (r.start() / SNAPSHOT_BUCKET_SECS..=r.end() / SNAPSHOT_BUCKET_SECS)
+                    .map(pool_snapshot_key)
             })
             .collect();
-        if keys.is_empty() {
-            return;
-        }
-        let values = match redis.mget::<Vec<Option<String>>, _>(keys).await {
+        let values = match redis.mget::<Vec<Option<String>>, _>(keys.clone()).await {
             Ok(v) => v,
             Err(e) => {
                 warn!(error = %e, "pool snapshot read failed, pace served from cache until stale");
                 return;
             }
         };
-        let snapshots: Vec<PoolSnapshot> = values
+        let snapshots: Vec<PoolSnapshot> = keys
             .iter()
-            .flatten()
-            .filter_map(|json| match serde_json::from_str(json) {
+            .zip(&values)
+            .filter_map(|(key, json)| match serde_json::from_str(json.as_deref()?) {
                 Ok(s) => Some(s),
                 Err(e) => {
-                    warn!(error = %e, "unreadable pool snapshot skipped");
+                    warn!(key, error = %e, "unreadable pool snapshot skipped");
                     None
                 }
             })
@@ -308,7 +308,7 @@ impl AppState {
     /// SET NX, so the first instance in a bucket writes it and the rest
     /// leave it. A pool with no 7-day reading yet writes nothing: an empty
     /// snapshot would later read as "no reading" for every account.
-    async fn write_pool_snapshot(&self, redis: &RedisClient, now: u64, bucket: u64) {
+    async fn write_pool_snapshot(&self, redis: &RedisClient, now: u64) {
         let accounts: HashMap<String, Reading> = self
             .pool_readings()
             .await
@@ -325,21 +325,18 @@ impl AppState {
                 return;
             }
         };
+        let key = pool_snapshot_key(now / SNAPSHOT_BUCKET_SECS);
         let stored: Result<Option<String>, fred::error::RedisError> = redis
             .set(
-                pool_snapshot_key(bucket),
+                key.as_str(),
                 json,
                 Some(Expiration::EX(SNAPSHOT_TTL_SECS)),
                 Some(SetOptions::NX),
                 false,
             )
             .await;
-        match stored {
-            Ok(_) => self
-                .pool_trend
-                .last_snapshot_bucket
-                .store(bucket, Ordering::Relaxed),
-            Err(e) => warn!(error = %e, "pool snapshot write failed, retried next refresh"),
+        if let Err(e) = stored {
+            warn!(key, error = %e, "pool snapshot write failed, retried next refresh");
         }
     }
 }

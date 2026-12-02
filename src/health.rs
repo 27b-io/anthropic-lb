@@ -236,7 +236,7 @@ impl AppState {
             // Raw, not time-adjusted, and only accounts with their own rate
             // state: the trend sums accounts (`pool_trend`).
             if ep.has_own_rate_state() {
-                trend.add(i, info.utilization_7d, info.reset_7d, now, self.soft_limit);
+                trend.add(i, Reading::of(&info), now, self.soft_limit);
             }
         }
         let (five_hour, seven_day) = (five_hour.finish(), seven_day.finish());

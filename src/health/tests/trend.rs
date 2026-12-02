@@ -32,18 +32,8 @@ async fn trend_is_scoped_to_the_callers_allowed_endpoints() {
 }
 
 #[tokio::test]
-async fn an_account_with_no_seven_day_reading_is_not_in_the_set() {
-    let state = health_state("http://127.0.0.1:9", |s| s.soft_limit = 0.9);
-    set_util(&state, 0, 0.1, 0.4).await;
-    let trend = state.pool_health(&state.caller(WIDE)).await.seven_day.trend;
-    assert_eq!(
-        trend.capacity,
-        Some(0.9),
-        "EP_B has no reading; the OpenAI endpoint none"
-    );
-    assert_eq!(trend.headroom, Some(0.5));
-
-    // No reading anywhere: every figure null.
+async fn a_set_with_no_seven_day_reading_reports_every_figure_null() {
+    // EP_B with no reading is left out: `health_body_schema_is_pinned`.
     let state = health_state("http://127.0.0.1:9", |s| s.soft_limit = 0.9);
     let trend = state.pool_health(&state.caller(WIDE)).await.seven_day.trend;
     assert_eq!(trend, SevenDayTrend::default());

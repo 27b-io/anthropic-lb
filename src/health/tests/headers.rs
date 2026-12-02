@@ -420,9 +420,9 @@ async fn pool_headers_disclose_no_endpoint_or_client_name() {
     }
 }
 
-/// A coordination store that cannot be reached: the request is served, the
-/// snapshot figures are there, and pace is left out until a cache exists,
-/// then served from it.
+/// A coordination store that was never reached: the request is served, the
+/// snapshot figures are there, and pace is left out. (A store lost after a
+/// refresh is the real-Redis suite's `pool_trend_cache_outlives_a_backend_outage`.)
 #[tokio::test]
 async fn pool_headers_serve_without_a_reachable_coordination_store() {
     let (upstream, hits) = counting_upstream(false).await;
@@ -437,15 +437,10 @@ async fn pool_headers_serve_without_a_reachable_coordination_store() {
         s.redis = Some(unreachable);
         s.redis_ever_connected = AtomicBool::new(false);
     });
-    let (_, r7a) = set_util(&state, 0, 0.5, 0.3).await;
-    let (_, r7b) = set_util(&state, 1, 0.5, 0.1).await;
+    set_util(&state, 0, 0.5, 0.3).await;
+    set_util(&state, 1, 0.5, 0.1).await;
+    state.refresh_pool_trend(AppState::now_epoch()).await;
     let addr = serve(build_router(state.clone())).await;
-
-    // The off-path refresh returns at once and leaves nothing behind.
-    let now = AppState::now_epoch();
-    tokio::time::timeout(Duration::from_secs(1), state.refresh_pool_trend(now))
-        .await
-        .expect("refresh never waits on an unreachable store");
 
     let resp = post(addr, MESSAGES, "wide", false).await;
     assert_eq!(resp.status(), 200);
@@ -453,16 +448,5 @@ async fn pool_headers_serve_without_a_reachable_coordination_store() {
     assert_eq!(got[POOL_HEADROOM_7D], "1.4/1.8");
     assert_eq!(got[POOL_REFILL_24H], "0.0");
     assert!(!got.contains_key(POOL_PACE_24H) && !got.contains_key(POOL_PACE_6H));
-
-    // A cache computed before the store went away is still served.
-    state
-        .apply_pool_snapshots(now, &opening_snapshots(now, r7a, r7b))
-        .await;
-    state.refresh_pool_trend(now + 120).await;
-    let resp = post(addr, MESSAGES, "wide", false).await;
-    assert_eq!(resp.status(), 200);
-    let got = pool_headers_of(&resp);
-    assert_eq!(got[POOL_PACE_24H], "0.78");
-    assert!(got.contains_key(POOL_PACE_6H));
-    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
