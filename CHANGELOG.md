@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.4.4](https://github.com/27b-io/anthropic-lb/compare/v0.4.3...v0.4.4) (2026-12-02)
+
+
+### Features
+
+* **LAB-13315:** per-client allowed_endpoints hard allow-list ([#338](https://github.com/27b-io/anthropic-lb/issues/338)) ([f60f41e](https://github.com/27b-io/anthropic-lb/commit/f60f41ec5b2e51fd363f9e08cf578108a7dc7a55))
+* **LAB-13316:** client-readable pool health at GET /v1/lb/health ([#340](https://github.com/27b-io/anthropic-lb/issues/340)) ([b4eb7b0](https://github.com/27b-io/anthropic-lb/commit/b4eb7b00bcbffa19b7a995b6cda5fd6b95410721))
+
+
+### Bug Fixes
+
+* **LAB-11758:** refuse response-cache Redis ops at once while the connection is down ([#339](https://github.com/27b-io/anthropic-lb/issues/339)) ([7341306](https://github.com/27b-io/anthropic-lb/commit/7341306ed55e88320e0453c7cd53a71dbfc4dc4e))
+* **LAB-13296:** forward thinking-display-updates-* and thinking-binding-controls-* on OAuth endpoints ([#336](https://github.com/27b-io/anthropic-lb/issues/336)) ([d15aa61](https://github.com/27b-io/anthropic-lb/commit/d15aa61783bd54dfc0a1458bce83cf93d8379dd2))
+
 ## [0.4.3](https://github.com/27b-io/anthropic-lb/compare/v0.4.2...v0.4.3) (2026-10-29)
 
 
