@@ -53,6 +53,34 @@ async fn set_util(state: &AppState, idx: usize, u5: f64, u7: f64) -> (u64, u64) 
     (r5, r7)
 }
 
+/// Snapshots that open both windows: EP_A at 0.1 and EP_B at 0.2, each
+/// taken 5 minutes before its window's start.
+fn opening_snapshots(now: u64, reset_a: u64, reset_b: u64) -> Vec<PoolSnapshot> {
+    [BURN_6H_SECS, BURN_24H_SECS]
+        .iter()
+        .map(|w| PoolSnapshot {
+            at: now - w - 300,
+            accounts: [
+                (
+                    EP_A.to_owned(),
+                    Reading {
+                        u: 0.1,
+                        reset: Some(reset_a),
+                    },
+                ),
+                (
+                    EP_B.to_owned(),
+                    Reading {
+                        u: 0.2,
+                        reset: Some(reset_b),
+                    },
+                ),
+            ]
+            .into(),
+        })
+        .collect()
+}
+
 async fn get(addr: SocketAddr, header: Option<(&str, String)>) -> reqwest::Response {
     let mut req = Client::new().get(format!("http://{addr}{HEALTH_ROUTE}"));
     if let Some((k, v)) = header {
@@ -146,7 +174,7 @@ async fn health_records_no_usage_or_budget() {
 
 #[tokio::test]
 async fn health_body_schema_is_pinned() {
-    let state = health_state("http://127.0.0.1:9", |_| {});
+    let state = health_state("http://127.0.0.1:9", |s| s.soft_limit = 0.9);
     let (r5, r7) = set_util(&state, 0, 0.2, 0.4).await;
     let addr = serve(build_router(state.clone())).await;
     let body: serde_json::Value = get(addr, Some(("x-api-key", test_key("wide"))))
@@ -155,14 +183,23 @@ async fn health_body_schema_is_pinned() {
         .await
         .unwrap();
     let today = AppState::now_epoch() / 86400;
-    // EP_B reports nothing yet: the windows average EP_A alone.
+    // EP_B reports nothing yet: the windows average EP_A alone, and the
+    // trend's set is EP_A alone. No coordination store, so no pace.
     assert_eq!(
         body,
         serde_json::json!({
             "status": "healthy",
             "endpoints": {"available": 3, "total": 3},
             "five_hour": {"utilization": 0.2, "resets_at": r5},
-            "seven_day": {"utilization": 0.4, "resets_at": r7},
+            "seven_day": {
+                "utilization": 0.4,
+                "resets_at": r7,
+                "capacity": 0.9,
+                "headroom": 0.5,
+                "refill_24h": 0.0,
+                "pace_24h": null,
+                "pace_6h": null,
+            },
             "emergency_brake": false,
             "budget": {"daily_limit": 1000, "used_today": 0, "resets_at": (today + 1) * 86400},
         })
@@ -380,3 +417,4 @@ async fn health_body_discloses_no_endpoint_or_client_name() {
 }
 
 mod headers;
+mod trend;

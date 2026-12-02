@@ -918,7 +918,11 @@ endpoint, account or other client and reflects no upstream header.
   "status": "elevated",
   "endpoints": { "available": 3, "total": 4 },
   "five_hour": { "utilization": 0.74, "resets_at": 1764590400 },
-  "seven_day": { "utilization": 0.41, "resets_at": 1764892800 },
+  "seven_day": {
+    "utilization": 0.41, "resets_at": 1764892800,
+    "capacity": 66.6, "headroom": 14.9, "refill_24h": 9.9,
+    "pace_24h": 0.79, "pace_6h": 0.53
+  },
   "emergency_brake": false,
   "budget": { "daily_limit": 5000000, "used_today": 1250000, "resets_at": 1764633600 }
 }
@@ -931,6 +935,10 @@ endpoint, account or other client and reflects no upstream header.
 | `endpoints.total` | Endpoints in the caller's routable set, OpenAI-protocol ones included |
 | `five_hour.utilization`, `seven_day.utilization` | Mean time-adjusted utilisation (0–1) of the routable Anthropic-protocol endpoints that report the window, as routing reads it (near-reset discount and status floors applied). A window that has already reset counts as 0. `null` when no endpoint reports it. OpenAI-protocol endpoints report no utilisation and are left out |
 | `five_hour.resets_at`, `seven_day.resets_at` | Earliest future reset among those endpoints, Unix seconds; `null` when none is known |
+| `seven_day.capacity` | Account-weeks, one decimal: `soft_limit` × the number of accounts in the set with a 7-day reading. One account-week is one account spent from 0 to `soft_limit`. The set is the routable Anthropic-protocol endpoints with their own credentials (passthrough endpoints have no pool account), each counted once |
+| `seven_day.headroom` | Account-weeks, one decimal: `capacity` less the sum of each account's raw 7-day utilisation clamped at `soft_limit` |
+| `seven_day.refill_24h` | Account-weeks, one decimal: the clamped utilisation of the accounts whose 7-day window resets within 24 hours |
+| `seven_day.pace_24h`, `seven_day.pace_6h` | Burn pace, two decimals: the clamped utilisation the set added over the last 24 h (or 6 h, scaled to a day), as a share of a week's `capacity`. `1.0` spends every account to `soft_limit` exactly once a week; below 1 the week's capacity outlasts the week, above 1 it runs out early. Per account, a rise counts, a fall counts 0, and a window that reset (its reset moved later by more than the measuring window) counts its post-reset value; an account with no reading at the window's start counts 0 |
 | `emergency_brake` | Whether the emergency brake is refusing non-operator traffic. The brake reads the whole pool, not just the caller's set |
 | `budget` | The caller's daily token budget (`daily_limit`, `used_today`, `resets_at` = next UTC midnight, Unix seconds), or `null` when it has none |
 
@@ -941,6 +949,21 @@ wins), so two calls landing on different replicas can disagree briefly;
 `budget.used_today` is this replica's copy of the shared counter, raised to the
 fleet-wide value on every sync pass. Without `redis_url`, each replica answers
 from the traffic and probes it alone has seen.
+
+**Headroom and pace.** The five trend figures sum raw 7-day utilisation,
+clamped at `soft_limit`, in account-weeks; `seven_day.utilization` is instead a
+mean of time-adjusted values, so the two do not convert into each other. The
+ceiling is where an account leaves the healthy set, so use past it is no
+routable headroom. A set with no 7-day reading reports all five as `null`. Pace
+needs history: with `redis_url`, one replica writes a snapshot of every
+account's 7-day reading per 5-minute bucket (kept about 25 hours) to the shared
+store, and each replica reads the snapshots off the request path at most once a
+minute and caches the result. A window's pace is `null` until a snapshot exists
+in the hour before its start, so after a first deploy `pace_6h` appears after
+about 6 hours and `pace_24h` after about 24; it is also `null` when the cache
+is more than 5 minutes old (the store has been unreachable that long). Without
+`redis_url` both paces are always `null`; `capacity`, `headroom` and
+`refill_24h` need no history and are always served.
 
 **Response headers.** The same view, for a person reading responses rather
 than a scheduler polling: every response from `/v1/messages` and
@@ -960,6 +983,10 @@ refusals.
 | `x-alb-pool-reset-5h` | `five_hour.resets_at` | Unix seconds |
 | `x-alb-pool-utilization-7d` | `seven_day.utilization` | 0–1, two decimals |
 | `x-alb-pool-reset-7d` | `seven_day.resets_at` | Unix seconds |
+| `x-alb-pool-headroom-7d` | `seven_day.headroom`, `seven_day.capacity` | `<headroom>/<capacity>`, account-weeks, one decimal each, e.g. `14.9/66.6` |
+| `x-alb-pool-refill-24h` | `seven_day.refill_24h` | Account-weeks, one decimal |
+| `x-alb-pool-pace-24h` | `seven_day.pace_24h` | Two decimals, `1.00` = on pace for the week |
+| `x-alb-pool-pace-6h` | `seven_day.pace_6h` | Two decimals |
 
 A field the body reports as `null` is left out, never sent as `0` or empty.
 `emergency_brake` and `budget` have no header: `status` already reads

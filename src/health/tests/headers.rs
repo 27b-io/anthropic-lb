@@ -4,13 +4,17 @@
 use super::*;
 use std::collections::BTreeMap;
 
-const POOL_HEADERS: [&str; 6] = [
+const POOL_HEADERS: [&str; 10] = [
     POOL_STATUS,
     POOL_ENDPOINTS,
     POOL_UTILIZATION_5H,
     POOL_RESET_5H,
     POOL_UTILIZATION_7D,
     POOL_RESET_7D,
+    POOL_HEADROOM_7D,
+    POOL_REFILL_24H,
+    POOL_PACE_24H,
+    POOL_PACE_6H,
 ];
 
 const MESSAGES: &str = "/v1/messages";
@@ -103,6 +107,18 @@ fn expected_from_body(body: &serde_json::Value) -> BTreeMap<String, String> {
             out.insert(reset.to_owned(), r.to_string());
         }
     }
+    let seven = &body["seven_day"];
+    if let (Some(h), Some(c)) = (seven["headroom"].as_f64(), seven["capacity"].as_f64()) {
+        out.insert(POOL_HEADROOM_7D.to_owned(), format!("{h:.1}/{c:.1}"));
+    }
+    if let Some(r) = seven["refill_24h"].as_f64() {
+        out.insert(POOL_REFILL_24H.to_owned(), format!("{r:.1}"));
+    }
+    for (field, name) in [("pace_24h", POOL_PACE_24H), ("pace_6h", POOL_PACE_6H)] {
+        if let Some(p) = seven[field].as_f64() {
+            out.insert(name.to_owned(), format!("{p:.2}"));
+        }
+    }
     out
 }
 
@@ -126,9 +142,18 @@ fn pool_headers_names_and_formats_are_pinned() {
             utilization: Some(0.7449),
             resets_at: Some(1_764_590_400),
         },
-        seven_day: WindowHealth {
-            utilization: Some(0.41),
-            resets_at: Some(1_764_892_800),
+        seven_day: SevenDayHealth {
+            window: WindowHealth {
+                utilization: Some(0.41),
+                resets_at: Some(1_764_892_800),
+            },
+            trend: SevenDayTrend {
+                capacity: Some(66.6),
+                headroom: Some(14.9),
+                refill_24h: Some(9.9),
+                pace_24h: Some(0.79),
+                pace_6h: Some(0.5),
+            },
         },
         emergency_brake: false,
         budget: Some(BudgetHealth {
@@ -149,6 +174,10 @@ fn pool_headers_names_and_formats_are_pinned() {
         ("x-alb-pool-reset-5h", "1764590400"),
         ("x-alb-pool-utilization-7d", "0.41"),
         ("x-alb-pool-reset-7d", "1764892800"),
+        ("x-alb-pool-headroom-7d", "14.9/66.6"),
+        ("x-alb-pool-refill-24h", "9.9"),
+        ("x-alb-pool-pace-24h", "0.79"),
+        ("x-alb-pool-pace-6h", "0.50"),
     ]
     .iter()
     .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
@@ -168,9 +197,18 @@ fn pool_headers_omit_null_fields() {
             utilization: None,
             resets_at: Some(7),
         },
-        seven_day: WindowHealth {
-            utilization: Some(0.0),
-            resets_at: None,
+        seven_day: SevenDayHealth {
+            window: WindowHealth {
+                utilization: Some(0.0),
+                resets_at: None,
+            },
+            trend: SevenDayTrend {
+                capacity: Some(1.8),
+                headroom: Some(0.0),
+                refill_24h: Some(0.0),
+                pace_24h: None,
+                pace_6h: Some(0.0),
+            },
         },
         emergency_brake: false,
         budget: None,
@@ -180,6 +218,23 @@ fn pool_headers_omit_null_fields() {
     assert!(!h.contains_key(POOL_RESET_7D));
     assert_eq!(h[POOL_RESET_5H], "7");
     assert_eq!(h[POOL_UTILIZATION_7D], "0.00", "a known 0 is still sent");
+    assert!(!h.contains_key(POOL_PACE_24H));
+    assert_eq!(h[POOL_PACE_6H], "0.00");
+    assert_eq!(h[POOL_HEADROOM_7D], "0.0/1.8");
+    assert_eq!(h[POOL_REFILL_24H], "0.0");
+
+    // An empty set: none of the trend headers.
+    let mut empty = health;
+    empty.seven_day.trend = SevenDayTrend::default();
+    let h = empty.headers();
+    for name in [
+        POOL_HEADROOM_7D,
+        POOL_REFILL_24H,
+        POOL_PACE_24H,
+        POOL_PACE_6H,
+    ] {
+        assert!(!h.contains_key(name), "{name}");
+    }
 }
 
 /// Streaming and non-streaming, on both forwarding surfaces: the pool
@@ -194,9 +249,13 @@ async fn pool_headers_on_every_forwarded_response_match_the_health_route() {
         (CHAT, true),
     ] {
         let (upstream, hits) = counting_upstream(stream).await;
-        let state = anthropic_state(&upstream, |_| {});
-        set_util(&state, 0, 0.62, 0.30).await;
-        set_util(&state, 1, 0.80, 0.10).await;
+        let state = anthropic_state(&upstream, |s| s.soft_limit = 0.9);
+        let (_, r7a) = set_util(&state, 0, 0.62, 0.30).await;
+        let (_, r7b) = set_util(&state, 1, 0.80, 0.10).await;
+        let now = AppState::now_epoch();
+        state
+            .apply_pool_snapshots(now, &opening_snapshots(now, r7a, r7b))
+            .await;
         let addr = serve(build_router(state.clone())).await;
 
         let resp = post(addr, path, "wide", stream).await;
@@ -227,6 +286,14 @@ async fn pool_headers_on_every_forwarded_response_match_the_health_route() {
         assert_eq!(
             got[POOL_UTILIZATION_5H], "0.71",
             "{path} stream={stream}: mean of 0.62 and 0.80"
+        );
+        assert_eq!(
+            got[POOL_HEADROOM_7D], "1.4/1.8",
+            "{path} stream={stream}: 2 × 0.9 less 0.30 and 0.10"
+        );
+        assert_eq!(
+            got[POOL_PACE_24H], "0.78",
+            "{path} stream={stream}: EP_A burned 0.2 of 1.8, EP_B fell"
         );
     }
 }
@@ -351,4 +418,51 @@ async fn pool_headers_disclose_no_endpoint_or_client_name() {
             }
         }
     }
+}
+
+/// A coordination store that cannot be reached: the request is served, the
+/// snapshot figures are there, and pace is left out until a cache exists,
+/// then served from it.
+#[tokio::test]
+async fn pool_headers_serve_without_a_reachable_coordination_store() {
+    let (upstream, hits) = counting_upstream(false).await;
+    let unreachable = RedisClient::new(
+        RedisConfig::from_url("redis://127.0.0.1:9").unwrap(),
+        None,
+        None,
+        None,
+    );
+    let state = anthropic_state(&upstream, |s| {
+        s.soft_limit = 0.9;
+        s.redis = Some(unreachable);
+        s.redis_ever_connected = AtomicBool::new(false);
+    });
+    let (_, r7a) = set_util(&state, 0, 0.5, 0.3).await;
+    let (_, r7b) = set_util(&state, 1, 0.5, 0.1).await;
+    let addr = serve(build_router(state.clone())).await;
+
+    // The off-path refresh returns at once and leaves nothing behind.
+    let now = AppState::now_epoch();
+    tokio::time::timeout(Duration::from_secs(1), state.refresh_pool_trend(now))
+        .await
+        .expect("refresh never waits on an unreachable store");
+
+    let resp = post(addr, MESSAGES, "wide", false).await;
+    assert_eq!(resp.status(), 200);
+    let got = pool_headers_of(&resp);
+    assert_eq!(got[POOL_HEADROOM_7D], "1.4/1.8");
+    assert_eq!(got[POOL_REFILL_24H], "0.0");
+    assert!(!got.contains_key(POOL_PACE_24H) && !got.contains_key(POOL_PACE_6H));
+
+    // A cache computed before the store went away is still served.
+    state
+        .apply_pool_snapshots(now, &opening_snapshots(now, r7a, r7b))
+        .await;
+    state.refresh_pool_trend(now + 120).await;
+    let resp = post(addr, MESSAGES, "wide", false).await;
+    assert_eq!(resp.status(), 200);
+    let got = pool_headers_of(&resp);
+    assert_eq!(got[POOL_PACE_24H], "0.78");
+    assert!(got.contains_key(POOL_PACE_6H));
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
 }

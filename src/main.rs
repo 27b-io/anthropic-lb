@@ -51,6 +51,7 @@ mod metrics;
 mod oauth_prompt;
 mod openai_compat;
 mod persistence;
+mod pool_trend;
 mod response_cache;
 mod reverse_translation;
 mod routing;
@@ -76,6 +77,7 @@ use oauth_prompt::*;
 use openai_compat::*;
 #[cfg(test)]
 use persistence::*;
+use pool_trend::*;
 use response_cache::*;
 use reverse_translation::*;
 use session_registry::*;
@@ -760,6 +762,7 @@ async fn main() {
         redis,
         redis_ever_connected: AtomicBool::new(false),
         cluster_info_cache: Mutex::new(None),
+        pool_trend: PoolTrend::default(),
         next_req_id: AtomicU64::new(0),
         instance_id: {
             use std::collections::hash_map::RandomState;
@@ -929,6 +932,11 @@ async fn main() {
             loop {
                 let rate_synced = sync_state.sync_from_redis(cadence.scope()).await;
                 cadence.advance(rate_synced);
+                // Only on fresh readings: a snapshot taken before the first
+                // rate sync would hold this instance's empty boot state.
+                if rate_synced {
+                    sync_state.refresh_pool_trend(AppState::now_epoch()).await;
+                }
                 // Heartbeat: register this instance
                 if let Some(redis) = sync_state.coordination_redis() {
                     let key = format!("alb:heartbeat:{instance_id}");
