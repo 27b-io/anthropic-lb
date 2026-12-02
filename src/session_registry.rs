@@ -1409,11 +1409,13 @@ impl AppState {
             // `exhaustion_response`'s rate-limited branch — recovery is
             // minutes to hours, and a short hint would tight-loop clients
             // into a still-saturated pool. Fail fast instead.
-            return Err(Box::new(proxy_error_response(
+            let mut resp = proxy_error_response(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limit_error",
                 "emergency: all accounts near exhaustion",
-            )));
+            );
+            resp.headers_mut().extend(self.pool_headers(caller).await);
+            return Err(Box::new(resp));
         }
 
         Ok(())

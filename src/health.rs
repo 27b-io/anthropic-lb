@@ -57,6 +57,74 @@ pub(crate) struct PoolHealth {
     pub(crate) budget: Option<BudgetHealth>,
 }
 
+// ── The same view as response headers ───────────────────────────────
+//
+// For a person reading responses rather than a scheduler polling the route:
+// the `PoolHealth` of the caller who sent the request, set on every proxied
+// response and on the pool-wide 429s. Names and formats are pinned by
+// `pool_headers_names_and_formats_are_pinned` and documented in the README;
+// change all three together.
+
+pub(crate) const POOL_STATUS: &str = "x-alb-pool-status";
+/// `<available>/<total>`.
+pub(crate) const POOL_ENDPOINTS: &str = "x-alb-pool-endpoints";
+/// Utilisation 0 to 1, two decimals.
+pub(crate) const POOL_UTILIZATION_5H: &str = "x-alb-pool-utilization-5h";
+pub(crate) const POOL_UTILIZATION_7D: &str = "x-alb-pool-utilization-7d";
+/// Unix seconds, as `anthropic-ratelimit-unified-*-reset`.
+pub(crate) const POOL_RESET_5H: &str = "x-alb-pool-reset-5h";
+pub(crate) const POOL_RESET_7D: &str = "x-alb-pool-reset-7d";
+
+impl PoolHealth {
+    /// The headers. A null field is left out rather than sent as 0: an
+    /// unknown window must not read as an empty one. `emergency_brake` and
+    /// `budget` are not carried: `status` already reads `exhausted` under the
+    /// brake, and the budget is the caller's own quota, not the pool's.
+    pub(crate) fn headers(&self) -> hyper::HeaderMap {
+        let mut h = hyper::HeaderMap::with_capacity(6);
+        h.insert(POOL_STATUS, HeaderValue::from_static(self.status));
+        let endpoints = format!("{}/{}", self.endpoints.available, self.endpoints.total);
+        // Digits and `/` or `.` only, so neither conversion can fail.
+        if let Ok(v) = HeaderValue::from_str(&endpoints) {
+            h.insert(POOL_ENDPOINTS, v);
+        }
+        for (window, util_name, reset_name) in [
+            (&self.five_hour, POOL_UTILIZATION_5H, POOL_RESET_5H),
+            (&self.seven_day, POOL_UTILIZATION_7D, POOL_RESET_7D),
+        ] {
+            if let Some(v) = window
+                .utilization
+                .and_then(|u| HeaderValue::from_str(&format!("{u:.2}")).ok())
+            {
+                h.insert(util_name, v);
+            }
+            if let Some(r) = window.resets_at {
+                h.insert(reset_name, HeaderValue::from(r));
+            }
+        }
+        h
+    }
+}
+
+impl AppState {
+    /// `pool_health(caller)` as headers: the one call per response.
+    pub(crate) async fn pool_headers(&self, caller: &Caller) -> hyper::HeaderMap {
+        self.pool_health(caller).await.headers()
+    }
+}
+
+/// Set the pool headers on a response being built, replacing any of the
+/// same name.
+pub(crate) fn with_pool_headers(
+    mut builder: axum::http::response::Builder,
+    pool: hyper::HeaderMap,
+) -> axum::http::response::Builder {
+    if let Some(h) = builder.headers_mut() {
+        h.extend(pool);
+    }
+    builder
+}
+
 /// Running mean and earliest future reset of one window.
 #[derive(Default)]
 struct WindowAcc {

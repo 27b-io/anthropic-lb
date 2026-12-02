@@ -462,7 +462,8 @@ can steer are locked down by default:
 - **Response headers are allow-listed.** Only `content-type`,
   `content-length`, `cache-control`, `request-id`, `retry-after`, and
   `x-should-retry` are reflected to callers (plus the proxy's own
-  `x-budget-status`).
+  `x-budget-status` and `x-alb-pool-*` headers, see
+  [Pool health](#pool-health-get-v1lbhealth)).
   `anthropic-ratelimit-*` (the pooled capacity of every account),
   `set-cookie`, and org-identifying headers are stripped;
   `expose_upstream_ratelimit_headers = true` restores the ratelimit
@@ -940,6 +941,36 @@ wins), so two calls landing on different replicas can disagree briefly;
 `budget.used_today` is this replica's copy of the shared counter, raised to the
 fleet-wide value on every sync pass. Without `redis_url`, each replica answers
 from the traffic and probes it alone has seen.
+
+**Response headers.** The same view, for a person reading responses rather
+than a scheduler polling: every response from `/v1/messages` and
+`/v1/chat/completions` that carries `x-budget-status` (streaming or not, success
+or upstream error), the pool-exhaustion `429` (and its transient `503`) and the
+emergency-brake `429` also carry these headers, computed for the caller that
+sent the request. They are taken from the same computation as this route, so for
+one caller and one routing state they agree with its body. They are not set on
+response-cache hits or on the caller's own budget and utilization-limit
+refusals.
+
+| Header | Mirrors | Format |
+|:-------|:--------|:-------|
+| `x-alb-pool-status` | `status` | `healthy`, `elevated`, `critical` or `exhausted` |
+| `x-alb-pool-endpoints` | `endpoints.available`, `endpoints.total` | `<available>/<total>`, e.g. `3/4` |
+| `x-alb-pool-utilization-5h` | `five_hour.utilization` | 0–1, two decimals, e.g. `0.74` |
+| `x-alb-pool-reset-5h` | `five_hour.resets_at` | Unix seconds |
+| `x-alb-pool-utilization-7d` | `seven_day.utilization` | 0–1, two decimals |
+| `x-alb-pool-reset-7d` | `seven_day.resets_at` | Unix seconds |
+
+A field the body reports as `null` is left out, never sent as `0` or empty.
+`emergency_brake` and `budget` have no header: `status` already reads
+`exhausted` while the brake is on, and the budget is the caller's own quota,
+not the pool's. Read a utilisation next to its reset: an account about to
+refill is drained first, so a high figure with a near reset is not a shortage.
+The per-replica caveat above applies: each replica computes the headers from
+its own state, so two responses served by different replicas can disagree
+briefly. Some edge
+proxies in front of the LB, such as a Cloudflare Worker that allow-lists the
+headers it passes on error responses, drop these on a `5xx`.
 
 **Polling.** Poll at most once a minute. Utilisation moves slowly between
 resets, and every call is an authenticated request that shares the
