@@ -527,6 +527,21 @@ const STATUS_HEALTHY_CEILING: f64 = 0.70;
 const STATUS_ELEVATED_CEILING: f64 = 0.85;
 const STATUS_EMERGENCY_FLOOR: f64 = 0.95;
 
+/// The band `util` falls in: "healthy", "elevated", "critical" or
+/// "emergency". The one place the thresholds are applied, so the
+/// `x-budget-status` header and `GET /v1/lb/health` cannot disagree.
+pub(crate) fn pressure_band(util: f64) -> &'static str {
+    if util < STATUS_HEALTHY_CEILING {
+        "healthy"
+    } else if util < STATUS_ELEVATED_CEILING {
+        "elevated"
+    } else if util < STATUS_EMERGENCY_FLOOR {
+        "critical"
+    } else {
+        "emergency"
+    }
+}
+
 /// Compute the budget pressure status for a response header.
 /// Returns one of "healthy", "elevated", "critical", "emergency".
 pub(crate) fn compute_pressure_status(effective_util: f64, caller: &Caller) -> &'static str {
@@ -535,15 +550,7 @@ pub(crate) fn compute_pressure_status(effective_util: f64, caller: &Caller) -> &
         return "healthy";
     }
 
-    let mut status = if effective_util < STATUS_HEALTHY_CEILING {
-        "healthy"
-    } else if effective_util < STATUS_ELEVATED_CEILING {
-        "elevated"
-    } else if effective_util < STATUS_EMERGENCY_FLOOR {
-        "critical"
-    } else {
-        "emergency"
-    };
+    let mut status = pressure_band(effective_util);
 
     // Upgrade status if client's utilization limit proximity exceeds 80%
     if let Some(limit) = caller.utilization_limit()

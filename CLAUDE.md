@@ -113,6 +113,7 @@ Some module names are older than their contents; this is the map.
 | `src/fallback.rs` | Forwarding to `protocol = "openai"` endpoints (`try_fallback_upstream`, called by both handlers) |
 | `src/log_sink.rs` | The optional HTTP log sink (`[log_sink]`): `StdoutTee`, the fmt layer's stdout writer that also hands each event to `LogSink::push` (bounded queue, never blocks), the batching flush task, the delivery counters on `/metrics` and the shutdown drain |
 | `src/stats.rs`, `src/metrics.rs` | `stats_handler` (`/_stats` JSON); `metrics_handler` (`/metrics` Prometheus) |
+| `src/health.rs` | `health_handler` (`GET /v1/lb/health`): the client-readable, allow-list-scoped pool health document (`AppState::pool_health`) |
 | `src/openai_compat.rs` | OpenAI→Anthropic translation for `/v1/chat/completions` (`translate_*`, `StreamContext`, streaming SSE) |
 | `src/reverse_translation.rs` | Anthropic→OpenAI translation for `openai` endpoints, SSE error frames, and `openai_chat_handler` (the `/v1/chat/completions` handler) |
 | `src/<module>/tests*`, `src/test_support.rs` | Unit + integration tests using mock upstream servers; shared fixtures |

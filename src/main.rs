@@ -45,6 +45,7 @@ mod client_store;
 mod config;
 mod fallback;
 mod handler;
+mod health;
 mod log_sink;
 mod metrics;
 mod oauth_prompt;
@@ -68,6 +69,7 @@ use client_store::*;
 use config::*;
 use fallback::*;
 use handler::*;
+use health::*;
 use log_sink::*;
 use metrics::*;
 use oauth_prompt::*;
@@ -325,6 +327,10 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/_ready", axum::routing::get(ready_handler))
         .route("/_stats", axum::routing::get(stats_handler))
         .route("/metrics", axum::routing::get(metrics_handler))
+        // Answered here, never forwarded: an explicit route outranks the
+        // proxy fallback, and a non-GET method gets 405 rather than falling
+        // through to it.
+        .route(HEALTH_ROUTE, axum::routing::get(health_handler))
         .route(
             "/v1/chat/completions",
             axum::routing::post(openai_chat_handler),
