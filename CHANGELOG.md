@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.6](https://github.com/27b-io/anthropic-lb/compare/v0.4.5...v0.4.6) (2026-12-03)
+
+
+### Features
+
+* **LAB-14019:** x-alb-pool-* headers carry 7-day headroom, 24h refill and burn pace ([#343](https://github.com/27b-io/anthropic-lb/issues/343)) ([edd766d](https://github.com/27b-io/anthropic-lb/commit/edd766d905ace925246dff4d2481aaa191baa798))
+
 ## [0.4.5](https://github.com/27b-io/anthropic-lb/compare/v0.4.4...v0.4.5) (2026-12-02)
 
 
