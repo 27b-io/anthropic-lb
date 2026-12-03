@@ -22,6 +22,16 @@ pub(crate) struct WindowHealth {
     pub(crate) resets_at: Option<u64>,
 }
 
+/// The 7-day window, plus the trend figures (`pool_trend`) of the same
+/// set: one JSON object.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct SevenDayHealth {
+    #[serde(flatten)]
+    pub(crate) window: WindowHealth,
+    #[serde(flatten)]
+    pub(crate) trend: SevenDayTrend,
+}
+
 /// The caller's own daily token budget.
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct BudgetHealth {
@@ -51,7 +61,7 @@ pub(crate) struct PoolHealth {
     pub(crate) status: &'static str,
     pub(crate) endpoints: EndpointCounts,
     pub(crate) five_hour: WindowHealth,
-    pub(crate) seven_day: WindowHealth,
+    pub(crate) seven_day: SevenDayHealth,
     pub(crate) emergency_brake: bool,
     /// Null when the caller has no budget.
     pub(crate) budget: Option<BudgetHealth>,
@@ -74,6 +84,13 @@ pub(crate) const POOL_UTILIZATION_7D: &str = "x-alb-pool-utilization-7d";
 /// Unix seconds, as `anthropic-ratelimit-unified-*-reset`.
 pub(crate) const POOL_RESET_5H: &str = "x-alb-pool-reset-5h";
 pub(crate) const POOL_RESET_7D: &str = "x-alb-pool-reset-7d";
+/// `<headroom>/<capacity>`, account-weeks, one decimal each.
+pub(crate) const POOL_HEADROOM_7D: &str = "x-alb-pool-headroom-7d";
+/// Account-weeks, one decimal.
+pub(crate) const POOL_REFILL_24H: &str = "x-alb-pool-refill-24h";
+/// Burn pace, two decimals; 1.0 is on pace for the week.
+pub(crate) const POOL_PACE_24H: &str = "x-alb-pool-pace-24h";
+pub(crate) const POOL_PACE_6H: &str = "x-alb-pool-pace-6h";
 
 impl PoolHealth {
     /// The headers. A null field is left out rather than sent as 0: an
@@ -81,7 +98,7 @@ impl PoolHealth {
     /// `budget` are not carried: `status` already reads `exhausted` under the
     /// brake, and the budget is the caller's own quota, not the pool's.
     pub(crate) fn headers(&self) -> hyper::HeaderMap {
-        let mut h = hyper::HeaderMap::with_capacity(6);
+        let mut h = hyper::HeaderMap::with_capacity(10);
         h.insert(POOL_STATUS, HeaderValue::from_static(self.status));
         let endpoints = format!("{}/{}", self.endpoints.available, self.endpoints.total);
         // Digits and `/` or `.` only, so neither conversion can fail.
@@ -90,7 +107,7 @@ impl PoolHealth {
         }
         for (window, util_name, reset_name) in [
             (&self.five_hour, POOL_UTILIZATION_5H, POOL_RESET_5H),
-            (&self.seven_day, POOL_UTILIZATION_7D, POOL_RESET_7D),
+            (&self.seven_day.window, POOL_UTILIZATION_7D, POOL_RESET_7D),
         ] {
             if let Some(v) = window
                 .utilization
@@ -100,6 +117,24 @@ impl PoolHealth {
             }
             if let Some(r) = window.resets_at {
                 h.insert(reset_name, HeaderValue::from(r));
+            }
+        }
+        let trend = &self.seven_day.trend;
+        let figures = [
+            (
+                POOL_HEADROOM_7D,
+                trend
+                    .headroom
+                    .zip(trend.capacity)
+                    .map(|(h, c)| format!("{h:.1}/{c:.1}")),
+            ),
+            (POOL_REFILL_24H, trend.refill_24h.map(|r| format!("{r:.1}"))),
+            (POOL_PACE_24H, trend.pace_24h.map(|p| format!("{p:.2}"))),
+            (POOL_PACE_6H, trend.pace_6h.map(|p| format!("{p:.2}"))),
+        ];
+        for (name, value) in figures {
+            if let Some(v) = value.and_then(|v| HeaderValue::from_str(&v).ok()) {
+                h.insert(name, v);
             }
         }
         h
@@ -185,6 +220,7 @@ impl AppState {
 
         let mut total = 0;
         let (mut five_hour, mut seven_day) = (WindowAcc::default(), WindowAcc::default());
+        let mut trend = TrendAcc::default();
         for (i, ep) in self.endpoints.iter().enumerate() {
             if !routable(i) {
                 continue;
@@ -197,6 +233,11 @@ impl AppState {
             let (_, _, adj_5h, adj_7d) = effective_utilization(&info, now, "");
             five_hour.add(adj_5h, info.reset_5h, now);
             seven_day.add(adj_7d, info.reset_7d, now);
+            // Raw, not time-adjusted, and only accounts with their own rate
+            // state: the trend sums accounts (`pool_trend`).
+            if ep.has_own_rate_state() {
+                trend.add(i, Reading::of(&info), now, self.soft_limit);
+            }
         }
         let (five_hour, seven_day) = (five_hour.finish(), seven_day.finish());
 
@@ -216,7 +257,10 @@ impl AppState {
             status,
             endpoints: EndpointCounts { available, total },
             five_hour,
-            seven_day,
+            seven_day: SevenDayHealth {
+                window: seven_day,
+                trend: trend.finish(&self.pool_trend, now, self.soft_limit),
+            },
             emergency_brake,
             budget: self.budget_health(caller, now),
         }

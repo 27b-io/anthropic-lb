@@ -754,6 +754,8 @@ pub(crate) struct AppState {
     pub(crate) redis_ever_connected: AtomicBool,
     /// Cached cluster info from Redis, updated by background sync task.
     pub(crate) cluster_info_cache: Mutex<Option<serde_json::Value>>,
+    /// Cached 7-day burns behind the pace figures (`refresh_pool_trend`).
+    pub(crate) pool_trend: PoolTrend,
     /// Monotonic request ID counter for log correlation.
     pub(crate) next_req_id: AtomicU64,
     /// Random instance ID for cross-replica log disambiguation.

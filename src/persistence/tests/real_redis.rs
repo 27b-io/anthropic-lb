@@ -66,6 +66,9 @@ mod redis_integration {
         ResponseCacheRedisReconnect = 23,
         ResponseCacheRedisOutageBound = 24,
         ResponseCacheRedisStall = 25,
+        PoolSnapshotOnePerBucket = 26,
+        PoolTrendFromEarlierSnapshots = 27,
+        PoolTrendCacheOutlivesOutage = 28,
     }
 
     impl Db {
@@ -2437,5 +2440,150 @@ mod redis_integration {
         assert_eq!(sets_sent, slots, "only the writes with a slot were sent");
         let dbsize: u64 = redis::cmd("DBSIZE").query_async(&mut direct).await.unwrap();
         assert_eq!(dbsize, 1, "no stalled write reached Redis");
+    }
+
+    /// A state on `client` with Anthropic endpoints `names`, the default
+    /// 0.9 ceiling, and an open policy so `caller` works.
+    fn trend_state(names: &[&str], client: RedisClient) -> Arc<AppState> {
+        Arc::new(
+            TestPolicy::open().install(AppState {
+                endpoints: names
+                    .iter()
+                    .map(|n| make_endpoint(n, Protocol::Anthropic))
+                    .collect(),
+                redis: Some(client),
+                soft_limit: 0.9,
+                ..test_state_base()
+            }),
+        )
+    }
+
+    async fn set_7d(state: &AppState, idx: usize, u: f64, reset: u64) {
+        let mut info = state.endpoints[idx].rate_info.write().await;
+        info.utilization_7d = Some(u);
+        info.reset_7d = Some(reset);
+    }
+
+    async fn snapshot_keys(conn: &mut redis::aio::ConnectionManager) -> Vec<String> {
+        let mut keys: Vec<String> = conn.keys("alb:pool_snap:*").await.unwrap();
+        keys.sort();
+        keys
+    }
+
+    /// Two instances sharing one store: the first in a bucket writes its
+    /// snapshot, the second leaves it, and the next bucket gets one more.
+    /// Kept about 25 h.
+    #[tokio::test]
+    async fn pool_snapshot_is_written_once_per_bucket_across_instances() {
+        let Some((mut conn, fred)) = redis_test_conn(Db::PoolSnapshotOnePerBucket).await else {
+            return;
+        };
+        let a = trend_state(&["ps-a", "ps-b"], fred.clone());
+        let b = trend_state(&["ps-a", "ps-b"], fred);
+        let reset = AppState::now_epoch() + 3 * 86400;
+        set_7d(&a, 0, 0.3, reset).await;
+        set_7d(&b, 0, 0.5, reset).await;
+        // ps-b has no reading on either: left out of the snapshot.
+        let now = AppState::now_epoch() / 300 * 300;
+
+        a.refresh_pool_trend(now).await;
+        b.refresh_pool_trend(now + 10).await;
+        a.refresh_pool_trend(now + 60).await;
+        let keys = snapshot_keys(&mut conn).await;
+        assert_eq!(keys, [pool_snapshot_key(now / 300)], "one per bucket");
+        let json: String = conn.get(&keys[0]).await.unwrap();
+        let snap: PoolSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(snap.at, now, "the first instance wrote it");
+        assert_eq!(snap.accounts.len(), 1);
+        assert_eq!(
+            snap.accounts["ps-a"],
+            Reading {
+                u: 0.3,
+                reset: Some(reset)
+            }
+        );
+        let ttl: i64 = conn.ttl(&keys[0]).await.unwrap();
+        assert!((25 * 3600 - 60..=25 * 3600).contains(&ttl), "ttl {ttl}");
+
+        b.refresh_pool_trend(now + 300).await;
+        assert_eq!(
+            snapshot_keys(&mut conn).await,
+            [
+                pool_snapshot_key(now / 300),
+                pool_snapshot_key(now / 300 + 1)
+            ]
+        );
+    }
+
+    /// A fresh instance computes pace from snapshots another instance wrote
+    /// before it started.
+    #[tokio::test]
+    async fn pool_trend_reads_snapshots_written_before_the_instance_started() {
+        let Some((_conn, fred)) = redis_test_conn(Db::PoolTrendFromEarlierSnapshots).await else {
+            return;
+        };
+        let now = AppState::now_epoch();
+        let reset = now + 3 * 86400;
+        let writer = trend_state(&["pt-a"], fred.clone());
+        set_7d(&writer, 0, 0.1, reset).await;
+        writer.refresh_pool_trend(now - 86400 - 300).await;
+        set_7d(&writer, 0, 0.45, reset).await;
+        writer.refresh_pool_trend(now - 6 * 3600 - 300).await;
+
+        let fresh = trend_state(&["pt-a"], fred);
+        set_7d(&fresh, 0, 0.5, reset).await;
+        let before = fresh
+            .pool_health(&fresh.caller("pt-cli"))
+            .await
+            .seven_day
+            .trend;
+        assert_eq!(
+            (before.pace_24h, before.pace_6h),
+            (None, None),
+            "nothing read yet"
+        );
+        fresh.refresh_pool_trend(now).await;
+        let trend = fresh
+            .pool_health(&fresh.caller("pt-cli"))
+            .await
+            .seven_day
+            .trend;
+        assert_eq!(trend.capacity, Some(0.9));
+        assert_eq!(trend.headroom, Some(0.4));
+        assert_eq!(trend.pace_24h, Some(3.11), "0.4 × 7 / 0.9");
+        assert_eq!(trend.pace_6h, Some(1.56), "0.05 × 28 / 0.9");
+    }
+
+    /// The store dies after a refresh: the next refresh returns promptly,
+    /// and the cached pace is still served.
+    #[tokio::test]
+    async fn pool_trend_cache_outlives_a_backend_outage() {
+        let Some((fred, kill)) = proxied_conn(Db::PoolTrendCacheOutlivesOutage).await else {
+            return;
+        };
+        let now = AppState::now_epoch();
+        let reset = now + 3 * 86400;
+        let state = trend_state(&["po-a"], fred);
+        set_7d(&state, 0, 0.2, reset).await;
+        state.refresh_pool_trend(now - 6 * 3600 - 300).await;
+        set_7d(&state, 0, 0.3, reset).await;
+        state.refresh_pool_trend(now).await;
+        let pace = |s: &Arc<AppState>| {
+            let s = s.clone();
+            async move {
+                s.pool_health(&s.caller("po-cli"))
+                    .await
+                    .seven_day
+                    .trend
+                    .pace_6h
+            }
+        };
+        assert_eq!(pace(&state).await, Some(3.11), "0.1 × 28 / 0.9");
+
+        kill_proxy(kill).await;
+        tokio::time::timeout(Duration::from_secs(5), state.refresh_pool_trend(now + 60))
+            .await
+            .expect("a refresh against a dead store returns");
+        assert_eq!(pace(&state).await, Some(3.11), "served from cache");
     }
 }

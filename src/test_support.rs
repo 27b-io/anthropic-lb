@@ -176,6 +176,7 @@ pub(crate) fn test_state_base() -> AppState {
         // startup-outage test overrides this back to false.
         redis_ever_connected: AtomicBool::new(true),
         cluster_info_cache: Mutex::new(None),
+        pool_trend: PoolTrend::default(),
         next_req_id: AtomicU64::new(0),
         instance_id: 0,
         probe_interval_secs: 300,
