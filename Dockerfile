@@ -1,4 +1,4 @@
-FROM rust:bookworm@sha256:9181b56c2a21ab1d5e73cffe04fc762426d30aa7fac3c91141dd033f49a7fc8b AS builder
+FROM rust:bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS builder
 WORKDIR /app
 # rust-toolchain.toml must ride along: rustup in the builder reads it, keeping
 # the image on the pinned compiler. Drop it and the build silently floats on
@@ -10,7 +10,7 @@ COPY src/ src/
 ARG GIT_SHA=unknown
 RUN ANTHROPIC_LB_GIT_SHA=$GIT_SHA cargo build --release --locked
 
-FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 1000 app && useradd -u 1000 -g 1000 -s /sbin/nologin app
 COPY --from=builder /app/target/release/anthropic-lb /usr/local/bin/
